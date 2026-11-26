@@ -79,9 +79,6 @@ MAX_ACQUISITION_INDEX = 31
 ENABLE_CONDITIONAL = 1
 DISABLE_CONDITIONAL = 0
 
-# time required by qblox trigger network to send a trigger; 400ns is conservative - the official guideline is 388ns between 2 modules
-WAIT_TRIGGER_NETWORK_INTERMODULES = 400
-
 # LINQ identifier qp.qblox.measure_herald() sends its results with. Identifiers 1 to 15 send them back to the same
 # sequencer only (self-cast), so no route is needed; a QProgram has only one herald, so a fixed identifier is enough
 HERALD_LINQ_ID = 1
@@ -1797,7 +1794,7 @@ class QbloxCompiler:
         play = Play(bus=element.bus, waveform=element.waveform, wait_time=time_of_flight)
         acquire = Acquire(bus=element.bus, weights=element.weights, save_adc=element.save_adc)
         sync = Sync([element.bus, element.control_bus])
-        wait = Wait(bus=element.control_bus, duration=WAIT_TRIGGER_NETWORK_INTERMODULES)
+        wait = Wait(bus=element.control_bus, duration=element.padding_after_measure)
         play_reset_pulse = Play(bus=element.control_bus, waveform=element.reset_pulse)
 
         self._handle_latch_rst(bus=element.control_bus, duration=INST_MIN_WAIT)
