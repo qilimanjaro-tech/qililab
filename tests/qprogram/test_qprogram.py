@@ -34,7 +34,7 @@ from qililab.qprogram.operations import (
     WaitTrigger,
 )
 from qililab.utils.serialization import deserialize, deserialize_from, serialize, serialize_to
-from tests.qprogram.crosstalk.crosstalk_simulation import assert_compensated
+from tests.qprogram.crosstalk.crosstalk_simulation import assert_compensated, compensation_mismatches, simulate
 from tests.qprogram.test_structured_program import (
     TestStructuredProgram,
 )
@@ -1459,6 +1459,46 @@ class TestQProgram(TestStructuredProgram):
         parallel = compensated.body.elements[0]
         assert isinstance(parallel, Parallel)
         assert {for_loop_iterations(loop.start, loop.stop, loop.step) for loop in parallel.loops} == {4}
+
+    @staticmethod
+    def _two_loop_program(nested: bool) -> QProgram:
+        qp = QProgram()
+        a = qp.variable(label="a", domain=Domain.Voltage)
+        b = qp.variable(label="b", domain=Domain.Voltage)
+        with qp.for_loop(variable=a, start=0, stop=0.1, step=0.05):
+            qp.set_offset(bus="flux1", offset_path0=a)
+            qp.wait(bus="flux1", duration=100)
+            if nested:
+                with qp.for_loop(variable=b, start=0, stop=0.1, step=0.05):
+                    qp.set_offset(bus="flux2", offset_path0=b)
+                    qp.wait(bus="flux1", duration=100)
+        if not nested:
+            with qp.for_loop(variable=b, start=0, stop=0.1, step=0.05):
+                qp.set_offset(bus="flux2", offset_path0=b)
+                qp.wait(bus="flux1", duration=100)
+        return qp
+
+    def test_with_crosstalk_qblox_flux_state_carries_to_next_block(self):
+        """The flux a loop leaves behind is used by the block after it."""
+        crosstalk = CrosstalkMatrix().from_array(["flux1", "flux2"], np.array([[1, 0.2], [0.1, 1]]))
+        compensated = self._two_loop_program(nested=False).with_crosstalk_qblox(crosstalk)
+
+        assert_compensated(self._two_loop_program(nested=False), compensated, crosstalk)
+        first_wait_of_second_loop = simulate(compensated, ["flux1", "flux2"])[3]["offset"]
+        assert first_wait_of_second_loop["flux1"] == pytest.approx(0.1 / 0.98)
+
+    def test_with_crosstalk_qblox_outer_loop_sees_inner_loop_flux_state(self):
+        """Outer-loop iterations start from the flux the inner loop leaves behind."""
+        crosstalk = CrosstalkMatrix().from_array(["flux1", "flux2"], np.array([[1, 0.2], [0.1, 1]]))
+        compensated = self._two_loop_program(nested=True).with_crosstalk_qblox(crosstalk)
+
+        first_wait_at_a_005 = simulate(compensated, ["flux1", "flux2"])[4]["offset"]
+        assert first_wait_at_a_005["flux1"] == pytest.approx(0.03 / 0.98)
+        assert first_wait_at_a_005["flux2"] == pytest.approx(0.095 / 0.98)
+        # Only the first wait differs: on hardware flux2 isn't set yet in the first outer iteration.
+        mismatches = compensation_mismatches(self._two_loop_program(nested=True), compensated, crosstalk)
+        assert mismatches
+        assert all(mismatch.startswith("checkpoint 0,") for mismatch in mismatches)
 
     def test_with_crosstalk_qblox_offsets_across_loop_levels_carried_and_summed(self):
         """flux_1 offset set in the outer loop and flux_2 in the inner one: the outer level keeps its

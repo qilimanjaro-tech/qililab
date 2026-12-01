@@ -19,7 +19,16 @@ import numpy as np
 
 from qililab.constants import QBLOXCONSTANTS
 from qililab.core.variables import Domain, Variable, requires_domain
-from qililab.qprogram.blocks import Block, Conditional, ForLoop, Parallel, for_loop_iterations
+from qililab.qprogram.blocks import (
+    Average,
+    Block,
+    Conditional,
+    ForLoop,
+    InfiniteLoop,
+    Loop,
+    Parallel,
+    for_loop_iterations,
+)
 from qililab.qprogram.calibration import Calibration
 from qililab.qprogram.crosstalk_matrix import CrosstalkMatrix, NonLinearCrosstalkMatrix
 from qililab.qprogram.flux_vector import FluxVector, NonLinearFluxVector
@@ -557,7 +566,12 @@ class QProgram(StructuredProgram):
                         non_lin_play_waveforms.append(non_lin_flux_vector.get_corrected_play(non_lin_play_dict))
                         non_lin_offsets.append(non_lin_flux_vector.get_corrected_offsets())
                         non_lin_play_dict = {}
-                    traverse(element, variables, deepcopy(crosstalk_elements.flux_vector))
+                    body_exit = exit_fluxes(element, {}) if non_lin_flux_vector is None else None
+                    entry = deepcopy(crosstalk_elements.flux_vector)
+                    if body_exit is not None and isinstance(element, (ForLoop, Parallel, Average, InfiniteLoop, Loop)):
+                        # Iterations after the first one start from the flux the body leaves behind.
+                        apply_fluxes(entry, body_exit)
+                    traverse(element, variables, entry)
 
                     if variable_list is not None and any(
                         variable in self._parallel_loops for variable in variable_list
@@ -579,6 +593,11 @@ class QProgram(StructuredProgram):
                         block.elements[i] = parallel_loop
                         self._active_loops = self._active_loops[:-1]
                         self._loop_depths = self._loop_depths[:-1]
+
+                    if body_exit is not None:
+                        for operation_class in (SetOffset, SetGain):
+                            crosstalk_elements.restart_flux_vector(str(operation_class), check_after_loop=True)
+                        apply_fluxes(crosstalk_elements.flux_vector, body_exit)
 
             if non_lin_flux_vector is None:
                 block = handle_crosstalk_element(block=block, crosstalk_elements=crosstalk_elements)
@@ -653,6 +672,45 @@ class QProgram(StructuredProgram):
             else:
                 flux_vector[element.bus] = envelope
             return flux_vector
+
+        def final_value(loop: ForLoop | Loop) -> float:
+            if isinstance(loop, Loop):
+                return float(loop.values[-1])
+            return loop.start + (max(for_loop_iterations(loop.start, loop.stop, loop.step), 1) - 1) * loop.step
+
+        def exit_fluxes(block: Block, finals: dict[Variable, float]) -> dict[type, dict[str, float | Variable]]:
+            """Last flux of each crosstalk bus inside `block`, with the block's own loop variables at their final value."""
+            if isinstance(block, (ForLoop, Loop)):
+                finals = {**finals, block.variable: final_value(block)}
+            elif isinstance(block, Parallel):
+                finals = {**finals, **{loop.variable: final_value(loop) for loop in block.loops}}
+            last: dict[type, dict[str, float | Variable]] = {SetOffset: {}, SetGain: {}}
+            for element in block.elements:
+                if isinstance(element, Block):
+                    inner = exit_fluxes(element, finals)
+                    if isinstance(element, Conditional) and any(inner.values()):
+                        raise NotImplementedError(
+                            "Crosstalk compensation can't track flux set inside a conditional block."
+                        )
+                    for operation_class, values in inner.items():
+                        last[operation_class].update(values)
+                elif isinstance(element, (SetOffset, SetGain)) and element.bus in crosstalk.matrix:
+                    value = QProgram._flux_offset_value(element)
+                    last[type(element)][element.bus] = (
+                        finals.get(value, value) if isinstance(value, Variable) else value
+                    )
+            return last
+
+        def apply_fluxes(flux_vectors: dict[str, FluxVector], fluxes: dict[type, dict[str, float | Variable]]) -> None:
+            for operation_class, values in fluxes.items():
+                if not values:
+                    continue
+                key = str(operation_class)
+                if key not in flux_vectors:
+                    flux_vectors[key] = FluxVector()
+                    flux_vectors[key].set_crosstalk(crosstalk)
+                for bus, value in values.items():
+                    flux_vectors[key] = handle_flux_vector(flux_vectors[key], operation_class(bus, value))
 
         def handle_crosstalk_element(block: Block, crosstalk_elements: CrosstalkElements):
             """
