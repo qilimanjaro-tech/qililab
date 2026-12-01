@@ -230,7 +230,7 @@ package_module_name_map = { "qm-qua" = "qm", "ruamel-yaml" = "ruamel", "ipython"
 # The `notebook` extra holds what Plotly needs at runtime in Jupyter (`nbformat` for `fig.show()`,
 # `anywidget` for `go.FigureWidget` on Plotly >= 6). Qililab never imports them, so deptry treats
 # the extra as dev-only: no DEP002 for them, and DEP004 if `src` ever imports one.
-pep621_dev_dependency_groups = ["notebook"]
+optional_dependencies_dev_groups = ["notebook"]
 
 [tool.deptry.per_rule_ignores]
 # Never imported directly: SQLAlchemy loads it internally for the `postgresql://` dialect
