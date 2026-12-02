@@ -3855,8 +3855,8 @@ wheels = [
 
 [[package]]
 name = "qpysequence"
-version = "0.12.1.dev7+g64aaef8"
-source = { git = "https://github.com/qilimanjaro-tech/qpysequence?branch=qhc-1922-linq-herald-instructions#64aaef801915803844f91d0fb42fb85232ed9e5b" }
+version = "0.12.1.dev9+g183a375"
+source = { git = "https://github.com/qilimanjaro-tech/qpysequence?branch=qhc-1922-linq-herald-instructions#183a375e25b8fd0e9facb7e7c61a27ea81f04e40" }
 dependencies = [
     { name = "loguru" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
