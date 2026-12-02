@@ -141,10 +141,9 @@ class QProgram(StructuredProgram):
     def _reject_conflicting_trigger_mode(self, this_op: str, conflicting_modes: tuple[str, ...]) -> None:
         """Raise if ``_trigger_mode`` is already set to one of ``conflicting_modes``.
 
-        Only one mechanism (``wait_trigger()``, ``if_trigger()``,
-        ``qp.qblox.measure_reset()``, ``qp.qblox.measure_herald()``) can gate real-time execution per QProgram;
-        ``if_trigger()`` and ``qp.qblox.measure_herald()`` are each mutually exclusive with all the others, while
-        ``wait_trigger()`` and ``qp.qblox.measure_reset()`` aren't mutually exclusive with each other.
+        ``if_trigger()`` and ``qp.qblox.measure_herald()`` can't be combined in one QProgram with each other, with
+        ``wait_trigger()`` or with ``qp.qblox.measure_reset()``. ``wait_trigger()`` and ``qp.qblox.measure_reset()``
+        can be combined with each other.
         """
         if self._trigger_mode in conflicting_modes:
             raise NotImplementedError(
@@ -1942,7 +1941,8 @@ class QProgram(StructuredProgram):
 
             On ``bus``, the herald must come right after a ``qp.wait()`` of at least 50 ns, placed at the end of the
             loop when the herald comes first in it, as in the example: a measurement on the bus ending closer to the
-            herald can be read as its first attempt, or the sequencer can hang. Compiling raises otherwise.
+            herald can be read as its first attempt, or the sequencer can hang. Operations that take no time, such as
+            ``qp.set_frequency()``, can sit in between. Compiling raises otherwise.
 
             If no attempt finds the ground state, the shot runs unheralded.
 
@@ -1966,6 +1966,8 @@ class QProgram(StructuredProgram):
             Raises:
                 NotImplementedError: If ``qp.wait_trigger()``, ``qp.if_trigger()`` or ``qp.qblox.measure_reset()`` is
                     also used in this QProgram, or if only one of ``waveform`` and ``weights`` is a calibrated name.
+                    When compiling, if ``padding_after_measure`` is a variable. When executing with
+                    ``platform.execute_qprograms_parallel()``.
                 ValueError: If ``max_attempts`` is lower than 1. When compiling, if ``padding_after_measure`` is lower
                     than 200 ns.
 

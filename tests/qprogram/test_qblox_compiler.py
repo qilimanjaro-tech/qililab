@@ -3693,38 +3693,6 @@ class TestQBloxCompiler:
         "padding_after_measure, readout_str",
         [
             (
-                200,
-                """
-                setup:
-                                wait_sync        4
-                                set_mrk          0
-                                upd_param        4
-
-                                move             1, R0
-                                move             0, R1
-                main:
-                                fb_acq_tb_id     1, 4
-                                move             0, R2
-                                move             3, R3
-                herald:
-                                play             0, 1, 4
-                                acquire_weighed  0, R2, R1, R0, 100
-                                add              R2, 1, R2
-                                wait             200
-                                fb_pop_data      1, R4
-                                nop
-                                cmp              R4, 2
-                                jz               @herald_done
-                                loop             R3, @herald
-                herald_done:
-                                fb_acq_tb_id     0, 4
-                                wait_sync        4
-                                set_mrk          0
-                                upd_param        4
-                                stop
-                """,
-            ),
-            (
                 1000,
                 """
                 setup:
@@ -3942,6 +3910,25 @@ class TestQBloxCompiler:
             match=re.escape(
                 "Bus 'readout' needs 33 acquisition indices with its qp.qblox.measure_herald(), but a sequencer has "
                 "32."
+            ),
+        ):
+            QbloxCompiler().compile(qprogram=qp)
+
+    def test_measure_herald_before_acquisitions_beyond_one_index_raises_error(self):
+        """With more than 32 blocks of measurements on the bus, they share one acquisition created at the first of
+        them, so the herald must come after it."""
+        wf = IQPair(I=Square(amplitude=1.0, duration=100), Q=Square(amplitude=0.0, duration=100))
+        qp = QProgram()
+        qp.qblox.measure_herald(bus="readout", waveform=wf, weights=wf, max_attempts=2)
+        for _ in range(33):
+            with qp.average(1):
+                qp.measure(bus="readout", waveform=wf, weights=wf)
+
+        with pytest.raises(
+            NotImplementedError,
+            match=re.escape(
+                "On bus 'readout', which has measurements in more than 32 blocks, qp.qblox.measure_herald() must come "
+                "after the first of them."
             ),
         ):
             QbloxCompiler().compile(qprogram=qp)

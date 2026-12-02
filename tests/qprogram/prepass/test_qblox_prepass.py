@@ -326,6 +326,21 @@ class TestPrepareQblox:
 
         prepare_qblox(qp)
 
+    def test_measure_herald_next_to_operations_that_take_no_time(self):
+        """A set_frequency or set_gain on the herald's bus, right before it or after the wait, takes no time and
+        doesn't count."""
+        qp = QProgram()
+        frequency = qp.variable(label="frequency", domain=Domain.Frequency)
+        with qp.average(10):
+            with qp.for_loop(variable=frequency, start=1e6, stop=2e6, step=1e6):
+                qp.set_frequency(bus="readout", frequency=frequency)
+                qp.qblox.measure_herald(bus="readout", waveform=WEIGHTS, weights=WEIGHTS)
+                qp.measure(bus="readout", waveform=WEIGHTS, weights=WEIGHTS)
+                qp.wait(bus="readout", duration=50)
+                qp.set_gain(bus="readout", gain=0.5)
+
+        prepare_qblox(qp)
+
     def test_measure_herald_alone_on_its_bus(self):
         """Alone on its bus in the loop, the herald follows itself, whose last attempt waits for its own result."""
         qp = QProgram()
@@ -345,6 +360,21 @@ class TestPrepareQblox:
                 "qp.qblox.measure_herald()'s padding_after_measure (199) cannot be lower than 200 ns, the time LINQ "
                 "feedback takes to bring the result back."
             ),
+        ):
+            prepare_qblox(qp)
+
+    def test_measure_herald_padding_after_measure_variable_raises_error(self):
+        qp = QProgram()
+        padding = qp.variable(label="padding", domain=Domain.Time)
+        with qp.for_loop(variable=padding, start=200, stop=1000, step=200):
+            qp.qblox.measure_herald(
+                bus="readout", waveform=WEIGHTS, weights=WEIGHTS, padding_after_measure=padding
+            )
+            qp.wait(bus="readout", duration=50)
+
+        with pytest.raises(
+            NotImplementedError,
+            match=re.escape("qp.qblox.measure_herald()'s padding_after_measure cannot be a variable."),
         ):
             prepare_qblox(qp)
 

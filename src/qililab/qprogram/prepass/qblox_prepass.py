@@ -144,9 +144,9 @@ def prepare_qblox(
             ``qp.if_trigger()`` block has no operation on a Qblox bus, no wait time given or derivable from a QDAC
             ``set_trigger(position='step')`` + ``play(dwell=...)``, or a ``trigger_padding_ns`` below the trigger
             network's propagation delay.
-        NotImplementedError: If ``qp.if_trigger()`` is used in a way that isn't supported, if a
-            ``qp.qblox.measure_reset()``'s ``padding_after_measure`` is a variable, or if there is more than one
-            ``qp.qblox.measure_herald()``.
+        NotImplementedError: If ``qp.if_trigger()`` is used in a way that isn't supported, if the
+            ``padding_after_measure`` of a ``qp.qblox.measure_reset()`` or a ``qp.qblox.measure_herald()`` is a
+            variable, or if there is more than one ``qp.qblox.measure_herald()``.
     """
     if calibration is not None:
         if calibration.crosstalk_matrix_ac is not None:
@@ -190,18 +190,21 @@ def prepare_qblox(
     measure_heralds = [leaf for leaf in leaves if isinstance(leaf, MeasureHerald)]
     if len(measure_heralds) > 1:
         raise NotImplementedError("Only one qp.qblox.measure_herald() is supported per QProgram.")
-    if measure_heralds and measure_heralds[0].bus not in qblox_buses:
-        raise ValueError(
-            f"qp.qblox.measure_herald() measures on bus '{measure_heralds[0].bus}', but it must be a Qblox bus; the "
-            f"Qblox buses are {sorted(qblox_buses)}."
-        )
-    if measure_heralds and measure_heralds[0].padding_after_measure < QBLOXCONSTANTS.WAIT_LINQ_SELF_CAST:
-        raise ValueError(
-            f"qp.qblox.measure_herald()'s padding_after_measure ({measure_heralds[0].padding_after_measure}) cannot be "
-            f"lower than {QBLOXCONSTANTS.WAIT_LINQ_SELF_CAST} ns, the time LINQ feedback takes to bring the result back."
-        )
     if measure_heralds:
-        _validate_measure_herald_gap(qprogram.body, measure_heralds[0])
+        herald = measure_heralds[0]
+        if herald.bus not in qblox_buses:
+            raise ValueError(
+                f"qp.qblox.measure_herald() measures on bus '{herald.bus}', but it must be a Qblox bus; the Qblox buses "
+                f"are {sorted(qblox_buses)}."
+            )
+        if isinstance(herald.padding_after_measure, Variable):
+            raise NotImplementedError("qp.qblox.measure_herald()'s padding_after_measure cannot be a variable.")
+        if herald.padding_after_measure < QBLOXCONSTANTS.WAIT_LINQ_SELF_CAST:
+            raise ValueError(
+                f"qp.qblox.measure_herald()'s padding_after_measure ({herald.padding_after_measure}) cannot be lower "
+                f"than {QBLOXCONSTANTS.WAIT_LINQ_SELF_CAST} ns, the time LINQ feedback takes to bring the result back."
+            )
+        _validate_measure_herald_gap(qprogram.body, herald)
 
     return QbloxPrepassResult(
         qprogram=keep_instrument_operations(qprogram, qblox_bus_set),
@@ -289,8 +292,9 @@ def _validate_measure_herald_gap(body: Block, herald: MeasureHerald) -> None:
     ``MEASURE_HERALD_MIN_GAP_NS``, so no measurement on the bus ends closer to the herald.
 
     That is the element before the herald in its block, or, when the herald comes first in a loop, the loop's last
-    element, which ends the previous iteration. Only the operations on the herald's bus and the nested blocks count.
-    Nothing is checked for a herald that comes first in a block that isn't a loop, or that is alone on its bus in a loop.
+    element, which ends the previous iteration. Only the operations on the herald's bus that take time, such as plays,
+    measurements and waits, and the nested blocks count: a ``set_frequency()`` next to the herald is skipped. Nothing
+    is checked for a herald that comes first in a block that isn't a loop, or that is alone on its bus in a loop.
 
     Args:
         body (Block): The body of the QProgram.
@@ -312,7 +316,8 @@ def _validate_measure_herald_gap(body: Block, herald: MeasureHerald) -> None:
     elements = [
         element
         for element in block.elements
-        if isinstance(element, Block) or getattr(element, "bus", None) == herald.bus
+        if isinstance(element, Block)
+        or (getattr(element, "bus", None) == herald.bus and not isinstance(element, NON_REALTIME_OPERATIONS))
     ]
     index = next(i for i, element in enumerate(elements) if element is herald)
     if index == 0 and not isinstance(block, LOOP_BLOCKS):

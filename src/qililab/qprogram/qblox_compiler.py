@@ -1831,9 +1831,18 @@ class QbloxCompiler:
 
         Raises:
             ValueError: If the bus needs more acquisition indices than the sequencer has.
+            NotImplementedError: If the bus has measurements in more than ``MAX_ACQUISITION_INDEX + 1`` blocks and the
+                herald comes before the first of them.
         """
         bus = element.bus
         bus_info = self._buses[bus]
+        # Those measurements share one acquisition, which they create at the first of them: after the herald's own,
+        # it wouldn't be created
+        if bus_info.exceeds_depth and bus_info.bin_register is None:
+            raise NotImplementedError(
+                f"On bus '{bus}', which has measurements in more than {MAX_ACQUISITION_INDEX + 1} blocks, "
+                "qp.qblox.measure_herald() must come after the first of them."
+            )
 
         # The other acquisitions of the bus take the indices before: one per block, or only 0 when exceeds_depth
         acquisition_index = 1 if bus_info.exceeds_depth else len(self._acquisition_metadata.get(bus, {}))
