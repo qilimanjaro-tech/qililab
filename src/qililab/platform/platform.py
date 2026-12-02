@@ -1388,6 +1388,34 @@ class Platform:
             raise timeout
 
     @staticmethod
+    def _reject_scopes_sharing_a_qrm(
+        outputs: list[QbloxCompilationOutput], buses_per_qprogram: list[dict[str, Bus]]
+    ) -> None:
+        """Raise if two programs run together each scope a bus of the same QRM: a QRM has one scope.
+
+        One program scoping two buses of a QRM is refused when it is compiled.
+
+        Args:
+            outputs (list[QbloxCompilationOutput]): The compiled programs.
+            buses_per_qprogram (list[dict[str, Bus]]): The buses of each program, by alias.
+
+        Raises:
+            ValueError: If two programs scope buses of the same QRM.
+        """
+        scoped_modules: dict[str, str] = {}
+        for output, buses in zip(outputs, buses_per_qprogram):
+            for bus_alias in output.scopes:
+                for qrm in (
+                    instrument for instrument in buses[bus_alias].instruments if isinstance(instrument, QbloxQRM)
+                ):
+                    if qrm.alias in scoped_modules:
+                        raise ValueError(
+                            f"qp.qblox.scope() scopes buses '{scoped_modules[qrm.alias]}' and '{bus_alias}', both on QRM "
+                            f"'{qrm.alias}': a QRM has one scope, so scope one bus per QRM."
+                        )
+                    scoped_modules[qrm.alias] = bus_alias
+
+    @staticmethod
     def _setup_qblox_scopes(output: QbloxCompilationOutput, buses: dict[str, Bus]) -> None:
         """Configure the scope of each module a ``qp.qblox.scope`` scopes, for the bus it names.
 
@@ -1642,9 +1670,13 @@ class Platform:
 
         Returns:
             list[QProgramResult]: The results of the execution, one per QProgram, in the order of ``qprograms``.
+
+        Raises:
+            ValueError: If two programs each scope a bus of the same QRM.
         """
         sequences_per_qprogram = [output.sequences for output in outputs]
         buses_per_qprogram = self._resolve_qblox_parallel_buses(sequences_per_qprogram=sequences_per_qprogram)
+        self._reject_scopes_sharing_a_qrm(outputs=outputs, buses_per_qprogram=buses_per_qprogram)
         self._apply_qblox_threshold_parallel(outputs=outputs, buses_per_qprogram=buses_per_qprogram)
 
         if debug:

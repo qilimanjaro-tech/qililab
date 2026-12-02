@@ -17,7 +17,7 @@ import math
 import numbers
 from typing import cast
 
-from qprogram import Linspace
+from qprogram import Linspace, Range
 
 
 def to_scalar(value: object) -> object:
@@ -58,7 +58,10 @@ def for_loop_linspace(start: int | float, stop: int | float, step: int | float) 
         ValidationError: If ``step`` points away from ``stop``, which leaves no point to sweep.
     """
     start, stop, step = (cast("int | float", to_scalar(value)) for value in (start, stop, step))
-    return Linspace(start, stop, for_loop_iterations(start, stop, step))
+    num = for_loop_iterations(start, stop, step)
+    if num < 1:
+        Range(start, stop, step)  # raises, naming the step the user wrote
+    return Linspace(start, stop, num)
 
 
 def for_loop_iterations(start: int | float, stop: int | float, step: int | float) -> int:

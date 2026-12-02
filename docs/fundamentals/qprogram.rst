@@ -126,7 +126,7 @@ A measurement returns the integrated I/Q values by default. Ask for the threshol
 QDAC
 ------
 
-The QDAC plays a list of voltages, stepped by triggers. It is set up before the run: ``qp.qdac.play`` and ``qp.qdac.set_trigger`` go before the loops, and the loops on the Qblox buses wait for the QDAC's triggers. A QDAC operation inside a loop is rejected.
+The QDAC plays a list of voltages, stepped by triggers. It is set up before the run: ``qp.qdac.play`` and ``qp.qdac.set_trigger`` go before the loops, and the loops on the Qblox buses wait for the QDAC's triggers. A QDAC operation can sit inside a loop, but can't use the loop's variable.
 
 .. code-block:: python3
 

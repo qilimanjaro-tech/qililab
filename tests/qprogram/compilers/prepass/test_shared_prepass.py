@@ -133,3 +133,45 @@ class TestPrepareShared:
 
         with pytest.raises(ValidationError, match="The QProgram uses features qililab does not support"):
             prepare_shared(qp)
+
+    def test_qdac_operation_inside_a_loop_is_accepted(self):
+        """The QDAC is set up before the run: a QDAC operation can sit inside a loop when it doesn't use its variable."""
+        qp = QProgram()
+        v = qp.variable("v")
+        with qp.sweep(v).from_linspace(0.0, 0.5, 3):
+            qp.qdac.set_offset(bus="flux", offset=0.2)
+
+        prepare_shared(qp)
+
+    def test_qdac_operation_using_a_loop_variable_raises_validation_error(self):
+        """The QDAC is set up before the run, so a QDAC operation can't use a loop's variable."""
+        qp = QProgram()
+        v = qp.variable("v")
+        with qp.sweep(v).from_linspace(0.0, 0.5, 3):
+            qp.qdac.set_offset(bus="flux", offset=v)
+
+        with pytest.raises(
+            ValidationError,
+            match=re.escape(
+                "The QProgram uses features qililab does not support:\n"
+                "[error] empty-domain: Block 'Sweep' has no executable domain after DomainConstraints: qdac.SetOffset "
+                "references loop-bound variable 'v'; qdac has no FPGA, so the loop must dispatch host-side. (at body[0])"
+            ),
+        ):
+            prepare_shared(qp)
+
+    @pytest.mark.parametrize("dwell", [0, 1])
+    def test_qdac_play_with_a_dwell_below_the_qdac_minimum_raises_validation_error(self, dwell):
+        """The QDAC-II steps a play at most every 2 µs."""
+        qp = QProgram()
+        qp.qdac.play(bus="flux", waveform=Square(amplitude=0.1, duration=10), dwell=dwell)
+
+        with pytest.raises(
+            ValidationError,
+            match=re.escape(
+                "The QProgram uses features qililab does not support:\n"
+                f"[error] qdac.dwell-below-minimum: qdac.play dwell={dwell} is below the QDAC-II minimum of 2; dwell is in "
+                "microseconds (at body[0])"
+            ),
+        ):
+            prepare_shared(qp)

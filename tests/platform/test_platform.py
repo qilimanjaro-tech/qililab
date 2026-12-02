@@ -2091,6 +2091,32 @@ class TestMethods:
             with pytest.raises(ValueError, match=error_string):
                 platform.execute_qprograms_parallel(qp_list, debug=True)
 
+    def test_parallelisation_scopes_of_one_qrm_in_two_programs_raises_error(self):
+        """A QRM has one scope: two programs run together can't each scope a bus of the same QRM."""
+        runcard = copy.deepcopy(Galadriel.runcard)
+        runcard["buses"].append({"alias": "feedline_b", "instruments": ["QRM_0"], "channels": [1]})
+        platform = build_platform(runcard=runcard)
+        weights = IQPair(I=Square(amplitude=1.0, duration=120), Q=Square(amplitude=0.0, duration=120))
+        qprograms = []
+        for bus in ("feedline_input_output_bus", "feedline_b"):
+            qprogram = QProgram()
+            qprogram.qblox.scope(bus=bus)
+            qprogram.qblox.acquire(bus=bus, weights=weights)
+            qprograms.append(qprogram)
+
+        with (
+            patch.object(QbloxQRM, "setup_scope") as setup_scope,
+            pytest.raises(
+                ValueError,
+                match=re.escape(
+                    "qp.qblox.scope() scopes buses 'feedline_input_output_bus' and 'feedline_b', both on QRM 'QRM_0': "
+                    "a QRM has one scope, so scope one bus per QRM."
+                ),
+            ),
+        ):
+            platform.execute_qprograms_parallel(qprograms)
+        setup_scope.assert_not_called()
+
     def test_normalize_bus_mappings(self, platform: Platform):
         """Test the normalization of bus mappings"""
         n = 3

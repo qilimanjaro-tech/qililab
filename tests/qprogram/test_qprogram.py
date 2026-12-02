@@ -477,11 +477,19 @@ class TestQProgram:
         assert loop.num_iterations() == points
         np.testing.assert_allclose(loop.source.values(), np.linspace(start, stop, points))
 
-    def test_for_loop_with_step_pointing_away_from_stop_raises_error(self):
+    @pytest.mark.parametrize(
+        "step, message",
+        [
+            (-0.1, "Range step -0.1 moves away from stop (0.0 -> 1.0); flip the step sign or swap the bounds"),
+            (-2, "Range step -2.0 moves away from stop (0.0 -> 1.0); flip the step sign or swap the bounds"),
+        ],
+    )
+    def test_for_loop_with_step_pointing_away_from_stop_raises_error(self, step, message):
+        """The error names the step the user wrote."""
         qp = QProgram()
         variable = qp.variable("x")
-        with pytest.warns(FutureWarning), pytest.raises(ValidationError, match="Linspace num must be >= 1"):
-            qp.for_loop(variable=variable, start=0, stop=1, step=-2)
+        with pytest.warns(FutureWarning), pytest.raises(ValidationError, match=re.escape(message)):
+            qp.for_loop(variable=variable, start=0, stop=1, step=step)
 
     def test_parallel_method(self):
         """Sweeps combined with | run in lockstep, in a Parallel block."""
@@ -797,6 +805,23 @@ class TestQProgram:
         assert str(qp) == str(load_legacy_qprogram())
         (wait_trigger,) = [node for node in qp.body.walk() if isinstance(node, QbloxWaitTrigger)]
         assert type(wait_trigger.duration) is int
+
+    def test_deserialize_legacy_yaml_declares_the_variables_of_inserted_loops(self):
+        """The former insert_block didn't declare the variables of the loops it inserted: a program saved with such a
+        loop declares its variable when it loads, so it can be written as .qp."""
+        declaration = """  ? !IntVariable
+    _domain: *id010
+    _label: index
+    _uuid: *id011
+  : !VariableInfo {allocated_by: null, is_allocated: false}
+"""
+        text = LEGACY_QPROGRAM_YAML.replace(declaration, "")
+        assert text != LEGACY_QPROGRAM_YAML
+        with pytest.warns(UserWarning, match="had save_adc=True, which no longer exists"):
+            qp = ql.deserialize(text)
+
+        assert [variable.id for variable in qp.variables] == ["gain", "frequency_of_drive", "wait", "index"]
+        assert str(qp) == LEGACY_QPROGRAM_QP
 
     def test_deserialize_legacy_yaml_wait_trigger_with_a_port_is_a_qdac_one(self):
         """A former wait_trigger with a port waited on a QDAC trigger input."""

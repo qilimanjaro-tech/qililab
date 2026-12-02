@@ -418,6 +418,10 @@ def _construct_qprogram(constructor: BaseConstructor, node: MappingNode) -> Iter
     program._body = mapping["_body"]
     program._block_stack = deque([program._body])
     program._variables = list(mapping.get("_variables", {}))
+    # the former insert_block didn't declare the variables of the loops it inserted
+    for sweep in program.body.walk():
+        if isinstance(sweep, Sweep) and sweep.variable not in program._variables:
+            program._variables.append(sweep.variable)
     program.qblox.disable_autosync = bool(mapping.get("qblox", {}).get("disable_autosync", False))
     for index, operation in enumerate(node for node in program.body.walk() if isinstance(node, MeasurementOperation)):
         operation.handle.name = f"m{index}"
