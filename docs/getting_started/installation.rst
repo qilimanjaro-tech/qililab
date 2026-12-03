@@ -22,3 +22,6 @@ To install Qililab, please run:
 
 This will install all necessary dependencies to start using Qililab.
 
+To show Plotly figures in Jupyter, such as ``QProgram.draw()`` or ``Platform.draw()`` with ``.show()``, and to use live
+plotting, install the ``notebook`` extra in the environment of your Jupyter kernel: ``pip install "qililab[notebook]"``.
+

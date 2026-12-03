@@ -2109,6 +2109,21 @@ wheels = [
 ]
 
 [[package]]
+name = "nbformat"
+version = "5.11.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "fastjsonschema" },
+    { name = "jsonschema" },
+    { name = "jupyter-core" },
+    { name = "traitlets" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/31/72/b3446efab8756e7df4b8ec587f8e611cb5a7249e4323db480802f1d3be04/nbformat-5.11.1.tar.gz", hash = "sha256:32d4521c68c6e7d5b29c76defaeed9f42ea733142b9b19f88277ce10390b9c4d", size = 147775, upload-time = "2026-08-17T08:10:51.942Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1a/69/ee613f74085ca7103f79cd08d579c4f3177d1d26e5d3d9528d2d6536a707/nbformat-5.11.1-py3-none-any.whl", hash = "sha256:cc6698fa75f4fab8755ead786317815f13a6fee3b53311c0abb1a8b51d52f7ec", size = 79849, upload-time = "2026-08-17T08:10:50.18Z" },
+]
+
+[[package]]
 name = "nest-asyncio"
 version = "1.6.0"
 source = { registry = "https://pypi.org/simple" }
@@ -3192,7 +3207,7 @@ wheels = [
 
 [[package]]
 name = "qblox-instruments"
-version = "1.0.3"
+version = "1.4.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "configparser" },
@@ -3202,10 +3217,14 @@ dependencies = [
     { name = "numpy", version = "2.5.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pysquashfsimage" },
     { name = "qcodes" },
+    { name = "semver" },
     { name = "spirack" },
-    { name = "strenum" },
+    { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/3f/c5/92860233ea0d7f14df45df10633682f40d86ee03d2667b423c8f3c574307/qblox_instruments-1.0.3.tar.gz", hash = "sha256:798528d69253c64f6e70b283c623a7cb6b5265806320bd90cec424a9f384f5ff", size = 2305021, upload-time = "2025-12-15T22:37:11.946Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/74/38/6a0845a6348e250afc8499d4da2fc508f130ea37f1286842de605c8ceddb/qblox_instruments-1.4.2.tar.gz", hash = "sha256:e795fc8c70b31212de1803439f16d6a0eeae750b01b9b4ea58baab65632bf8fe", size = 4218347, upload-time = "2026-11-09T14:07:01.977Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2b/5e/53692df4279fb8ec3f776b59ddb62ed392689aa09cff3915fe7f5339e468/qblox_instruments-1.4.2-py3-none-any.whl", hash = "sha256:a9eb2e17df789399b4e50246d86a2ceb286b0bf6be3b0ec416127d3823e9e264", size = 4259875, upload-time = "2026-11-09T14:06:52.588Z" },
+]
 
 [[package]]
 name = "qcodes"
@@ -3333,9 +3352,14 @@ dependencies = [
     { name = "xarray" },
 ]
 
+[package.optional-dependencies]
+notebook = [
+    { name = "anywidget" },
+    { name = "nbformat" },
+]
+
 [package.dev-dependencies]
 dev = [
-    { name = "anywidget" },
     { name = "deptry" },
     { name = "mdformat" },
     { name = "mdformat-ruff" },
@@ -3359,6 +3383,7 @@ docs = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anywidget", marker = "extra == 'notebook'", specifier = ">=0.11.0" },
     { name = "cloudpickle", specifier = ">=3.0.0" },
     { name = "dash", specifier = ">=3.3.0" },
     { name = "dill", specifier = ">=0.3.9" },
@@ -3366,6 +3391,7 @@ requires-dist = [
     { name = "ipython", specifier = ">=8.0.0" },
     { name = "loguru", specifier = ">=0.7.0" },
     { name = "matplotlib", specifier = ">=3.9.0" },
+    { name = "nbformat", marker = "extra == 'notebook'", specifier = ">=4.2.0" },
     { name = "numpy", specifier = ">=1.26.0" },
     { name = "pandas", specifier = "==2.3.3" },
     { name = "plotly", specifier = ">=5.24.0" },
@@ -3373,7 +3399,7 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.9.0" },
     { name = "pydantic-settings", specifier = ">=2.12.0" },
     { name = "pyvisa-py", specifier = ">=0.7.2" },
-    { name = "qblox-instruments", specifier = "==1.0.3" },
+    { name = "qblox-instruments", specifier = "==1.4.2" },
     { name = "qcodes", specifier = "==0.54.3" },
     { name = "qcodes-contrib-drivers", specifier = ">=0.23.0" },
     { name = "qprogram", specifier = ">=0.3.0" },
@@ -3387,10 +3413,10 @@ requires-dist = [
     { name = "submitit", specifier = ">=1.5.2" },
     { name = "xarray", specifier = ">=2025.11.0" },
 ]
+provides-extras = ["notebook"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "anywidget", specifier = ">=0.9.21" },
     { name = "deptry", specifier = ">=0.23.0" },
     { name = "mdformat", specifier = ">=0.7.22" },
     { name = "mdformat-ruff", specifier = ">=0.1.3" },
@@ -3832,6 +3858,15 @@ wheels = [
 ]
 
 [[package]]
+name = "semver"
+version = "3.2.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/00/72/8b815ec1af19017aa9eacebb242715017d9950490a43319087af7758b19d/semver-3.2.0.tar.gz", hash = "sha256:adf2c822d2d8908a1dce0121da7da6511851fbd33080e61da8d2ba1e0677e8f3", size = 294641, upload-time = "2026-11-26T14:57:42.028Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/04/6b/3d136df12e661b573a66aa322b85361c13ddd6e37351dea4676612bb2a4e/semver-3.2.0-py3-none-any.whl", hash = "sha256:7a90434311f2d9914b1902490439d2c37b9477cd27958ff5f67021afa3e5db0b", size = 19834, upload-time = "2026-11-26T14:57:40.743Z" },
+]
+
+[[package]]
 name = "setuptools"
 version = "84.1.0"
 source = { registry = "https://pypi.org/simple" }
@@ -4124,15 +4159,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/28/e3/55dcc2cfbc3ca9c29519eb6884dd1415ecb53b0e934862d3559ddcb7e20b/stack_data-0.6.3.tar.gz", hash = "sha256:836a778de4fec4dcd1dcd89ed8abff8a221f58308462e1c4aa2a3cf30148f0b9", size = 44707, upload-time = "2023-09-30T13:58:05.479Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/f1/7b/ce1eafaf1a76852e2ec9b22edecf1daa58175c090266e9f6c64afcd81d91/stack_data-0.6.3-py3-none-any.whl", hash = "sha256:d5558e0c25a4cb0853cddad3d77da9891a08cb85dd9f9f91b9f8cd66e511e695", size = 24521, upload-time = "2023-09-30T13:58:03.53Z" },
-]
-
-[[package]]
-name = "strenum"
-version = "0.4.15"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/85/ad/430fb60d90e1d112a62ff57bdd1f286ec73a2a0331272febfddd21f330e1/StrEnum-0.4.15.tar.gz", hash = "sha256:878fb5ab705442070e4dd1929bb5e2249511c0bcf2b0eeacf3bcd80875c82eff", size = 23384, upload-time = "2023-06-29T22:02:58.399Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/81/69/297302c5f5f59c862faa31e6cb9a4cd74721cd1e052b38e464c5b402df8b/StrEnum-0.4.15-py3-none-any.whl", hash = "sha256:a30cda4af7cc6b5bf52c8055bc4bf4b2b6b14a93b574626da33df53cf7740659", size = 8851, upload-time = "2023-06-29T22:02:56.947Z" },
 ]
 
 [[package]]
