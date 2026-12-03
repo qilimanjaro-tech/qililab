@@ -269,8 +269,8 @@ quantum_machines: !_QuantumMachinesInterface
 # The same program, read through ql.deserialize and written as .qp.
 LEGACY_QPROGRAM_QP = """#!QProgram 0.3
 
-require qblox 0.2
-require qdac 0.3
+require qblox 0.3
+require qdac 0.4
 require qililab 0.1
 
 body:

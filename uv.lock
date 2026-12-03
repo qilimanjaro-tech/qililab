@@ -3403,8 +3403,8 @@ requires-dist = [
     { name = "qcodes", specifier = "==0.54.3" },
     { name = "qcodes-contrib-drivers", specifier = ">=0.23.0" },
     { name = "qprogram", specifier = ">=0.3.0" },
-    { name = "qprogram-qblox", git = "https://github.com/qilimanjaro-tech/qprogram-qblox?rev=d7cdd96e54ebfdb0f19ea98a6dca6cdff29d6a26" },
-    { name = "qprogram-qdac", git = "https://github.com/qilimanjaro-tech/qprogram-qdac?rev=db4545e992c20b9d330ed5c98ddd0c6607315221" },
+    { name = "qprogram-qblox", specifier = ">=0.3.0" },
+    { name = "qprogram-qdac", specifier = ">=0.4.0" },
     { name = "qpysequence", specifier = ">=0.12.0", index = "https://qilimanjaro-723412851021.d.codeartifact.eu-west-1.amazonaws.com/pypi/qilimanjaro/simple" },
     { name = "rich", specifier = ">=14.0.0" },
     { name = "ruamel-yaml", specifier = ">=0.18.10" },
@@ -3453,18 +3453,26 @@ wheels = [
 
 [[package]]
 name = "qprogram-qblox"
-version = "0.2.0"
-source = { git = "https://github.com/qilimanjaro-tech/qprogram-qblox?rev=d7cdd96e54ebfdb0f19ea98a6dca6cdff29d6a26#d7cdd96e54ebfdb0f19ea98a6dca6cdff29d6a26" }
+version = "0.3.0"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "qprogram" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/af/fe/9192ef95c662a5fecb0ba43d0bec6efe1f9ada9f21f92a5e090d546fcdae/qprogram_qblox-0.3.0.tar.gz", hash = "sha256:9541388a9a07c309d42491da281e4e186461fec24bfc5d9c3924e4efa74f0dde", size = 75093, upload-time = "2026-11-25T09:29:50.131Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1e/67/d848f15c6954f604bfff3d9d1d0062ba2f11449c22d69cf323c8e2a24787/qprogram_qblox-0.3.0-py3-none-any.whl", hash = "sha256:f2d5f0b3ced680d3a571913e835aa0deaf3979b4792a08dedc03f66aee0b9bbb", size = 25503, upload-time = "2026-11-25T09:29:49.42Z" },
 ]
 
 [[package]]
 name = "qprogram-qdac"
-version = "0.3.0"
-source = { git = "https://github.com/qilimanjaro-tech/qprogram-qdac?rev=db4545e992c20b9d330ed5c98ddd0c6607315221#db4545e992c20b9d330ed5c98ddd0c6607315221" }
+version = "0.4.0"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "qprogram" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/6a/d6/9f3b7c5e5e2df2779bbb6aa05f00ce1bb9c4e1cf0d729a82a4849a176cdf/qprogram_qdac-0.4.0.tar.gz", hash = "sha256:547945e7b7899eeae213b28bd0b44dad91aeea1f467cc32ea36188f26441c8ac", size = 65163, upload-time = "2026-12-02T09:41:26.964Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b7/8c/4ded9682bf0addb512bd59303cd2b7e9063a541ddd3fbb38ffe548686036/qprogram_qdac-0.4.0-py3-none-any.whl", hash = "sha256:6f0593789237f5dba9a90b767c860ecf3375d920af02105f744766aa9318ba96", size = 22042, upload-time = "2026-12-02T09:41:25.847Z" },
 ]
 
 [[package]]

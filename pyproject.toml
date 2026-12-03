@@ -40,8 +40,8 @@ dependencies = [
     "qcodes==0.54.3",
     "qcodes-contrib-drivers>=0.23.0",
     "qprogram>=0.3.0",
-    "qprogram-qblox",
-    "qprogram-qdac",
+    "qprogram-qblox>=0.3.0",
+    "qprogram-qdac>=0.4.0",
     "qpysequence>=0.12.0",
     "rich>=14.0.0",
     "ruamel-yaml>=0.18.10",
@@ -128,11 +128,6 @@ explicit = true
 
 [tool.uv.sources]
 qpysequence = { index = "qilimanjaro" }
-# Pinned to commits until their releases are out: qprogram-qblox's PR #9 (qp.qblox.scope and the IQDrag
-# check for qprogram 0.3, QHC-1847) and qprogram-qdac's PR #14 (qdac.play's repetitions unset by default, set_trigger's outputs as on main, QHC-1924). The git
-# sources are replaced by version pins once those are released.
-qprogram-qblox = { git = "https://github.com/qilimanjaro-tech/qprogram-qblox", rev = "d7cdd96e54ebfdb0f19ea98a6dca6cdff29d6a26" }
-qprogram-qdac = { git = "https://github.com/qilimanjaro-tech/qprogram-qdac", rev = "db4545e992c20b9d330ed5c98ddd0c6607315221" }
 
 [tool.ruff]
 line-length = 120
