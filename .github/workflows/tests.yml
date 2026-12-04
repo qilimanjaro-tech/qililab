@@ -54,7 +54,7 @@ jobs:
             **/uv.lock
 
       - name: Configure AWS Credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5  # v6.3.1
         with:
           role-to-assume: arn:aws:iam::723412851021:role/GitHub_actions_role
           aws-region: eu-west-1
@@ -62,7 +62,7 @@ jobs:
 
       - name: Assume deploy role in target account
         id: chained
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5  # v6.3.1
         with:
           role-to-assume: arn:aws:iam::723412851021:role/Code-Artifact-Publish
           aws-region: eu-west-1
@@ -120,9 +120,32 @@ jobs:
           use_oidc: true
           flags: "unittests"
 
+  # Publishing tests do not need private runtime dependencies or AWS credentials.
+  release-tools:
+    name: Release tools
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      RELEASE_TOOLS_INTEGRATION: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Install uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        with:
+          version: "0.13.8"
+          python-version: "3.13"
+          enable-cache: false
+      - name: Install release test tools
+        run: uv sync --project .github/release-tools --locked --no-build --no-default-groups --group test
+      - name: Test release tools
+        run: uv run --project .github/release-tools --no-sync pytest --confcutdir=tests/ci tests/ci -q
+
   all-tests:
     name: Tests
-    needs: [tests]
+    needs: [tests, release-tools]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
