@@ -1347,7 +1347,8 @@ class QbloxCompiler:
             break
         raise ValueError(
             f"Cannot sync buses {sorted(buses)}: bus '{bus}' is {gap} ns behind, which is shorter than the minimum "
-            f"wait of {INST_MIN_WAIT} ns, and it has no previous wait, play or acquire in this block to extend. "
+            f"wait of {INST_MIN_WAIT} ns, and the bus has no wait, play or acquire just before the sync in this block "
+            f"that can be extended. "
             f"Make the durations before this sync differ by 0 or by at least {INST_MIN_WAIT} ns."
         )
 

@@ -2021,8 +2021,8 @@ class TestQBloxCompiler:
         body = re.findall(r"^\s*(play|set_ph|wait)\s+(.*?)\s*$", repr(sequences["a"]._program), flags=re.MULTILINE)
         assert body == [("play", "0, 1, 54"), ("set_ph", "79577471"), ("play", "2, 3, 40")]
 
-    def test_sync_short_gap_with_nothing_to_fold_into_raises_error(self):
-        """With no previous instruction in the block, the error names the sync's buses and the gap."""
+    @staticmethod
+    def _short_gap_in_empty_block() -> QProgram:
         qp = QProgram()
         qp.qblox.disable_autosync = True
         with qp.average(10):
@@ -2030,8 +2030,40 @@ class TestQBloxCompiler:
             qp.play(bus="b", waveform=Square(1.0, 54))
             with qp.average(2):
                 qp.sync()
+        return qp
+
+    @staticmethod
+    def _short_gap_after_nested_loop() -> QProgram:
+        qp = QProgram()
+        qp.qblox.disable_autosync = True
+        with qp.average(10):
+            qp.play(bus="b", waveform=Square(1.0, 54))
+            with qp.average(1):
+                qp.play(bus="a", waveform=Square(1.0, 52))
+            qp.sync()
+        return qp
+
+    @staticmethod
+    def _short_gap_after_longest_wait() -> QProgram:
+        qp = QProgram()
+        with qp.average(10):
+            qp.wait(bus="a", duration=65534)
+            qp.wait(bus="b", duration=65536)
+            qp.sync()
+        return qp
+
+    @pytest.mark.parametrize(
+        "build_qprogram",
+        [
+            pytest.param(_short_gap_in_empty_block, id="empty_block"),
+            pytest.param(_short_gap_after_nested_loop, id="after_nested_loop"),
+            pytest.param(_short_gap_after_longest_wait, id="wait_at_maximum"),
+        ],
+    )
+    def test_sync_short_gap_with_nothing_to_fold_into_raises_error(self, build_qprogram):
+        """With nothing before the sync that can be extended, the error names the sync's buses and the gap."""
         with pytest.raises(ValueError, match=re.escape("Cannot sync buses ['a', 'b']: bus 'a' is 2 ns behind")):
-            QbloxCompiler().compile(qprogram=qp)
+            QbloxCompiler().compile(qprogram=build_qprogram())
 
     def test_if_trigger_sync_outside_block_on_same_bus_raises_error(self):
         qp = QProgram()
