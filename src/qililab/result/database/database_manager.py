@@ -49,7 +49,6 @@ _SCHEMA_MODELS: dict[DatabaseSchema, type[Measurement | AutocalMeasurement | Qaa
 _Entry = TypeVar("_Entry", bound=Measurement | AutocalMeasurement | QaaS_Experiment)
 
 # Columns read when ``light_read`` is set: the heavy columns are replaced by a boolean flag.
-# Note that some columns are missing that currently are not being used.
 _LIGHT_READ_ENTITIES = (
     Measurement.measurement_id,
     Measurement.sequence_id,
