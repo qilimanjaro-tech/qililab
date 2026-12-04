@@ -420,7 +420,6 @@ class DatabaseManager:
                 .order_by(Measurement.measurement_id)
                 .all()
             )
-        # Rewritten outside the session so the in-memory path change is never flushed back to the database.
         for meas in measurement_by_id_list:
             self._rewrite_result_path(meas)
         return measurement_by_id_list
