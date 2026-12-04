@@ -39,6 +39,9 @@ dependencies = [
     "qblox-instruments==1.4.2",
     "qcodes==0.54.3",
     "qcodes-contrib-drivers>=0.23.0",
+    "qprogram>=0.3.0",
+    "qprogram-qblox>=0.3.0",
+    "qprogram-qdac>=0.4.0",
     "qpysequence>=0.12.0",
     "rich>=14.0.0",
     "ruamel-yaml>=0.18.10",
@@ -49,13 +52,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-quantum-machines = [
-    "qm-qua==1.2.4",
-]
 notebook = [
     "anywidget>=0.11.0",
     "nbformat>=4.2.0",
 ]
+
+[project.entry-points."qprogram.vendors"]
+# Lets qprogram import qililab when it reads a .qp file that requires the qililab vendor (measure_reset, ...).
+qililab = "qililab.qprogram.formats.vendor"
 
 [dependency-groups]
 dev = [
@@ -99,11 +103,8 @@ describe_command = [
 
 [tool.uv]
 prerelease = "if-necessary-or-explicit"
-# qm-qua==1.2.4 depends on marshmallow>=3,<3.24; override until upstream loosens.
 override-dependencies = [
-    "marshmallow==3.26.2",
     "spirack==0.2.12",
-    "betterproto==2.0.0b7",
 ]
 # Floor recurring transitive CVE offenders so a generic re-resolve cannot regress them.
 constraint-dependencies = [
@@ -224,9 +225,9 @@ docstring-code-format = true
 docstring-code-line-length = "dynamic"
 
 [tool.deptry]
-# qm-qua imports as `qm`; ruamel-yaml imports as `ruamel`; ipython imports as `IPython`
-# (deptry can't guess any of these from the package name).
-package_module_name_map = { "qm-qua" = "qm", "ruamel-yaml" = "ruamel", "ipython" = "IPython" }
+# ruamel-yaml imports as `ruamel`; ipython imports as `IPython`
+# (deptry can't guess either from the package name).
+package_module_name_map = { "ruamel-yaml" = "ruamel", "ipython" = "IPython" }
 # The `notebook` extra holds what Plotly needs at runtime in Jupyter (`nbformat` for `fig.show()`,
 # `anywidget` for `go.FigureWidget` on Plotly >= 6). Qililab never imports them, so deptry treats
 # the extra as dev-only: no DEP002 for them, and DEP004 if `src` ever imports one.
@@ -288,9 +289,6 @@ mdformat = true
 filterwarnings = [
     "ignore::DeprecationWarning",
     "ignore::PendingDeprecationWarning"
-]
-markers = [
-    "qm: tests that require Quantum Machines",
 ]
 
 [tool.towncrier]
