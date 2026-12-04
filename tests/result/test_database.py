@@ -1154,8 +1154,9 @@ class Testdatabase:
     def test_tail(self, mock_read_sql, db_manager: DatabaseManager):
         db_manager.current_sample = "sampleA"
 
-        # Capture the mocked session
+        # Capture the mocked session, which `tail` enters as a context manager
         mock_session = db_manager.session()
+        mock_session.__enter__.return_value = mock_session
         query_mock = MagicMock()
         query_mock.filter.return_value = query_mock
         query_mock.order_by.return_value = query_mock
@@ -1172,10 +1173,9 @@ class Testdatabase:
         query_mock.order_by.assert_called()
         query_mock.all.assert_called()
         assert result == ["result1", "result2"]
+        # The session is always closed, so the read transaction cannot be left idle in transaction.
+        mock_session.__exit__.assert_called()
 
-        # Mock connection to Pandas
-        conn_mock = MagicMock()
-        db_manager.engine.connect.return_value.__enter__.return_value = conn_mock
         df_mock = MagicMock()
         mock_read_sql.return_value = df_mock
 
@@ -1193,8 +1193,9 @@ class Testdatabase:
     def test_head(self, mock_read_sql, db_manager: DatabaseManager):
         db_manager.current_sample = "sampleA"
 
-        # Capture the mocked session
+        # Capture the mocked session, which `head` enters as a context manager
         mock_session = db_manager.session()
+        mock_session.__enter__.return_value = mock_session
         query_mock = MagicMock()
         query_mock.filter.return_value = query_mock
         query_mock.order_by.return_value = query_mock
@@ -1211,10 +1212,9 @@ class Testdatabase:
         query_mock.order_by.assert_called()
         query_mock.all.assert_called()
         assert result == ["result1", "result2"]
+        # The session is always closed, so the read transaction cannot be left idle in transaction.
+        mock_session.__exit__.assert_called()
 
-        # Mock connection to Pandas
-        conn_mock = MagicMock()
-        db_manager.engine.connect.return_value.__enter__.return_value = conn_mock
         df_mock = MagicMock()
         mock_read_sql.return_value = df_mock
 
@@ -1670,7 +1670,22 @@ def test_get_engine(mock_create_engine):
     expected_url = f"postgresql://{user}:{passwd}@{host}:{port}/{database}"
 
     get_engine(user, passwd, host, port, database)
-    mock_create_engine.assert_called_once_with(expected_url)
+    mock_create_engine.assert_called_once_with(
+        expected_url,
+        pool_pre_ping=True,
+        pool_recycle=1800,
+        connect_args={"connect_timeout": 10, "application_name": "qililab"},
+    )
+
+
+@patch("qililab.result.database.database_manager.create_engine")
+def test_get_engine_overrides_defaults(mock_create_engine):
+    get_engine("user", "password", "localhost", "5432", "mydb", pool_pre_ping=False, pool_size=1)
+
+    _, kwargs = mock_create_engine.call_args
+    assert kwargs["pool_pre_ping"] is False
+    assert kwargs["pool_size"] == 1
+    assert kwargs["pool_recycle"] == 1800
 
 
 @patch("qililab.result.database.database_manager.get_db_manager")
@@ -1683,6 +1698,34 @@ def test_independent_load_by_id(mock_get_db_manager):
 
     mock_get_db_manager.assert_called_once()
     mock_db.load_by_id.assert_called_once_with(test_id)
+    # The manager owns an engine nothing else can dispose of, so it must be closed before returning.
+    mock_db.close.assert_called_once_with()
+
+
+@patch("qililab.result.database.database_manager.get_db_manager")
+def test_independent_load_by_id_closes_manager_on_error(mock_get_db_manager):
+    mock_db = MagicMock()
+    mock_db.load_by_id.side_effect = IndexError("Measurement entry [1] does not exist.")
+    mock_get_db_manager.return_value = mock_db
+
+    with pytest.raises(IndexError):
+        load_by_id(1)
+
+    mock_db.close.assert_called_once_with()
+
+
+def test_database_manager_close_disposes_engine(db_manager: DatabaseManager):
+    db_manager.close()
+
+    db_manager.engine.dispose.assert_called_once_with()
+
+
+def test_database_manager_context_manager_closes(db_manager: DatabaseManager):
+    with db_manager as entered:
+        assert entered is db_manager
+        db_manager.engine.dispose.assert_not_called()
+
+    db_manager.engine.dispose.assert_called_once_with()
 
 
 class TestDeprecated:
