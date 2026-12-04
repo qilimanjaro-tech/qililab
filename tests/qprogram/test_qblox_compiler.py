@@ -2062,8 +2062,10 @@ class TestQBloxCompiler:
     )
     def test_sync_short_gap_with_nothing_to_fold_into_raises_error(self, build_qprogram):
         """With nothing before the sync that can be extended, the error names the sync's buses and the gap."""
+        qp = build_qprogram()
+        compiler = QbloxCompiler()
         with pytest.raises(ValueError, match=re.escape("Cannot sync buses ['a', 'b']: bus 'a' is 2 ns behind")):
-            QbloxCompiler().compile(qprogram=build_qprogram())
+            compiler.compile(qprogram=qp)
 
     def test_if_trigger_sync_outside_block_on_same_bus_raises_error(self):
         qp = QProgram()
