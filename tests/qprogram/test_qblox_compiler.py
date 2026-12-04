@@ -2067,6 +2067,44 @@ class TestQBloxCompiler:
         with pytest.raises(ValueError, match=re.escape("Cannot sync buses ['a', 'b']: bus 'a' is 2 ns behind")):
             compiler.compile(qprogram=qp)
 
+    @pytest.mark.parametrize(
+        "build_qprogram",
+        [
+            pytest.param(_short_gap_in_empty_block, id="empty_block"),
+            pytest.param(_short_gap_after_nested_loop, id="after_nested_loop"),
+            pytest.param(_short_gap_after_longest_wait, id="wait_at_maximum"),
+        ],
+    )
+    def test_sync_short_gap_with_nothing_to_fold_into_pads_when_enabled(self, build_qprogram):
+        """With pad_short_sync_gaps, the lagging bus waits the gap plus 4 ns instead of raising."""
+        qp = build_qprogram()
+        qp.qblox.pad_short_sync_gaps = True
+        sequences, _ = QbloxCompiler().compile(qprogram=qp)
+        waits = re.findall(r"^\s*wait\s+(\d+)", repr(sequences["a"]._program), flags=re.MULTILINE)
+        assert waits[-1] == "6"
+
+    def test_sync_pads_every_bus_when_one_short_gap_cannot_be_folded(self):
+        """Padding is chosen before anything is folded: a bus that could fold its gap is padded like the others."""
+        qp = QProgram()
+        qp.qblox.disable_autosync = True
+        qp.qblox.pad_short_sync_gaps = True
+        with qp.average(10):
+            qp.play(bus="b", waveform=Square(1.0, 54))
+            qp.play(bus="a", waveform=Square(1.0, 52))
+            with qp.average(1):
+                qp.play(bus="c", waveform=Square(1.0, 52))
+            qp.sync()
+        sequences, _ = QbloxCompiler().compile(qprogram=qp)
+        timing = {
+            bus: re.findall(r"^\s*(play|wait)\s+(.*?)\s*$", repr(sequences[bus]._program), flags=re.MULTILINE)
+            for bus in ("a", "b", "c")
+        }
+        assert timing == {
+            "a": [("play", "0, 1, 52"), ("wait", "6")],
+            "b": [("play", "0, 1, 54"), ("wait", "4")],
+            "c": [("play", "0, 1, 52"), ("wait", "6")],
+        }
+
     def test_if_trigger_sync_outside_block_on_same_bus_raises_error(self):
         qp = QProgram()
         with qp.if_trigger(expected_wait_time_ns=2252):

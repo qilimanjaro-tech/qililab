@@ -1267,18 +1267,47 @@ class QbloxCompiler:
         Equalize durations across buses when there are no dynamic waits pending. If self._time_loop_counter == 0, we equalize on `static_duration`.
         Otherwise, we equalize on `duration_since_sync`.
         If include_delay is True, we also align each bus's delay so the  total (duration + delay) is matched.
+
+        A bus that is behind by less than ``INST_MIN_WAIT`` ns can't wait that long, so the gap is added to its previous
+        instruction instead (see `_find_gap_fold_target`). If that isn't possible for some bus, the sync either raises
+        an error or, when ``qp.qblox.pad_short_sync_gaps`` is set, adds ``INST_MIN_WAIT`` ns to every bus of the sync.
         """
         duration_attr = "static_duration" if self._time_loop_counter == 0 else "duration_since_sync"
         max_duration = max(getattr(self._buses[bus], duration_attr) for bus in buses)
         max_delay = max(self._buses[bus].delay for bus in buses) if include_delay else 0
+        duration_diffs = {
+            bus: (max_duration - getattr(self._buses[bus], duration_attr))
+            + ((max_delay - self._buses[bus].delay) if include_delay else 0)
+            for bus in buses
+        }
+
+        # Find where each short gap can be folded before changing anything, so that padding can still be chosen instead.
+        fold_targets = {
+            bus: self._find_gap_fold_target(bus=bus, gap=diff)
+            for bus, diff in duration_diffs.items()
+            if 0 < diff < INST_MIN_WAIT
+        }
+        unfoldable = sorted(bus for bus, target in fold_targets.items() if target is None)
+        padding = 0
+        if unfoldable:
+            if not getattr(self._qprogram.qblox, "pad_short_sync_gaps", False):
+                bus = unfoldable[0]
+                raise ValueError(
+                    f"Cannot sync buses {sorted(buses)}: bus '{bus}' is {duration_diffs[bus]} ns behind, which is "
+                    f"shorter than the minimum wait of {INST_MIN_WAIT} ns, and the bus has no wait, play or acquire "
+                    f"just before the sync in this block that can be extended. Make the durations before this sync "
+                    f"differ by 0 or by at least {INST_MIN_WAIT} ns, or set `qp.qblox.pad_short_sync_gaps = True` to "
+                    f"add {INST_MIN_WAIT} ns to every bus of such syncs."
+                )
+            padding = INST_MIN_WAIT
+
         for bus in buses:
-            current_duration = getattr(self._buses[bus], duration_attr)
-            delay_diff = (max_delay - self._buses[bus].delay) if include_delay else 0
-            duration_diff = (max_duration - current_duration) + delay_diff
+            duration_diff = duration_diffs[bus] + padding
             if duration_diff > 0:
-                if duration_diff < INST_MIN_WAIT:
+                fold_target = fold_targets.get(bus) if padding == 0 else None
+                if fold_target is not None:
                     # Too short for a wait of its own: extend the bus's previous instruction instead.
-                    self._fold_short_gap_into_previous_instruction(bus=bus, gap=duration_diff, buses=buses)
+                    self._fold_gap(bus=bus, index=fold_target, gap=duration_diff)
                 else:
                     self._handle_add_waits(bus=bus, duration=duration_diff)
                 # Only update static_duration once; if duration_attr == duration_since_sync, do not
@@ -1291,7 +1320,7 @@ class QbloxCompiler:
                         # Add a negative penalty for a bus that was not synced with the others
                     ) in self._buses:
                         if non_synced_bus not in buses:
-                            self._buses[non_synced_bus].duration_since_sync += -max_duration
+                            self._buses[non_synced_bus].duration_since_sync += -(max_duration + padding)
                     self._buses[bus].duration_since_sync += duration_diff
 
     # Instructions whose duration can absorb a gap shorter than the minimum wait. Their duration is the last argument.
@@ -1315,20 +1344,19 @@ class QbloxCompiler:
         QPyInstructions.ConversionInstruction,
     )
 
-    def _fold_short_gap_into_previous_instruction(self, bus: str, gap: int, buses: set[str]) -> None:
-        """Make a bus catch up by a gap shorter than the minimum wait, without adding a wait.
+    def _find_gap_fold_target(self, bus: str, gap: int) -> int | None:
+        """Find the instruction that can absorb a gap shorter than the minimum wait on a bus.
 
-        Q1ASM can't wait less than ``INST_MIN_WAIT`` ns, so the gap is added to the duration of the bus's previous
+        Q1ASM can't wait less than ``INST_MIN_WAIT`` ns, so the gap goes into the duration of the bus's previous
         ``wait``, ``play``, ``acquire`` or ``upd_param`` in the current block (e.g. ``play 0, 1, 52`` becomes
         ``play 0, 1, 54``). Parameter updates in between are skipped, since they take no time.
 
         Args:
             bus (str): The bus that has to catch up.
             gap (int): The gap in ns, between 1 and ``INST_MIN_WAIT - 1``.
-            buses (set[str]): The buses being synced, to name them in the error.
 
-        Raises:
-            ValueError: If the current block has no previous instruction on the bus whose duration can take the gap.
+        Returns:
+            int | None: The index of the instruction in the current block, or None if there is none that can be extended.
         """
         block = self._buses[bus].qpy_block_stack[-1]
         body_start = block._len_block_prologue
@@ -1338,19 +1366,20 @@ class QbloxCompiler:
             if isinstance(instruction, self._ZERO_TIME_PARAMETER_INSTRUCTIONS):
                 continue
             if isinstance(instruction, self._GAP_FOLDABLE_INSTRUCTIONS):
-                *other_arguments, duration = instruction.arguments
+                duration = instruction.arguments[-1]
                 if isinstance(duration, int) and duration + gap <= INST_MAX_WAIT:
-                    folded = type(instruction)(*other_arguments, duration + gap)
-                    folded.comment = instruction.comment
-                    block.components[index] = folded
-                    return
-            break
-        raise ValueError(
-            f"Cannot sync buses {sorted(buses)}: bus '{bus}' is {gap} ns behind, which is shorter than the minimum "
-            f"wait of {INST_MIN_WAIT} ns, and the bus has no wait, play or acquire just before the sync in this block "
-            f"that can be extended. "
-            f"Make the durations before this sync differ by 0 or by at least {INST_MIN_WAIT} ns."
-        )
+                    return index
+            return None
+        return None
+
+    def _fold_gap(self, bus: str, index: int, gap: int) -> None:
+        """Add a gap to the duration of the instruction at ``index`` in the bus's current block."""
+        block = self._buses[bus].qpy_block_stack[-1]
+        instruction = block.components[index]
+        *other_arguments, duration = instruction.arguments
+        folded = type(instruction)(*other_arguments, duration + gap)
+        folded.comment = instruction.comment
+        block.components[index] = folded
 
     def _handle_dynamic_sync(self, buses: set[str], include_delay: bool = False) -> None:
         #  TODO: Implement the case where two buses use the time variable - this will require an additional check similar to the one currently done between the maximum time of the other buses (now we ocmpare the max static and the dynamic,
