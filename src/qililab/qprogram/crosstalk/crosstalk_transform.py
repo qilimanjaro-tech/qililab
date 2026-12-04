@@ -464,6 +464,10 @@ class _QbloxCrosstalkCompensation:
             flux_vector[element.bus] = envelope  # type: ignore[assignment]
         return flux_vector
 
+    def sets_flux(self, element: Block | Operation) -> TypeGuard[SetOffset | SetGain]:
+        """Whether `element` is a `set_offset` or `set_gain` on a crosstalk bus."""
+        return isinstance(element, (SetOffset, SetGain)) and element.bus in self.crosstalk.matrix
+
     def exit_fluxes(
         self, block: Block, finals: dict[Variable, float], own_loops: bool = True
     ) -> dict[type, dict[str, float | Expression]]:
@@ -476,7 +480,7 @@ class _QbloxCrosstalkCompensation:
             if isinstance(element, Block):
                 for operation_class, values in self.exit_fluxes(element, finals).items():
                     last[operation_class].update(values)
-            elif isinstance(element, (SetOffset, SetGain)) and element.bus in self.crosstalk.matrix:
+            elif self.sets_flux(element):
                 last[type(element)][element.bus] = finals.get(value := _flux_value(element), value)  # type: ignore[call-overload]
         return last
 
@@ -486,7 +490,7 @@ class _QbloxCrosstalkCompensation:
         index = 0
         while index < len(block.elements):
             element = block.elements[index]
-            if isinstance(element, (SetOffset, SetGain)) and element.bus in self.crosstalk.matrix:
+            if self.sets_flux(element):
                 state[type(element)][element.bus] = _flux_value(element)
             elif isinstance(element, Block):
                 body_exit = self.exit_fluxes(element, {})
@@ -495,14 +499,7 @@ class _QbloxCrosstalkCompensation:
                     element, {cls: {**state[cls], **(body_exit[cls] if repeating else {})} for cls in state}
                 )
                 # The flux operations the body starts with, if something else follows them.
-                size = next(
-                    (
-                        i
-                        for i, child in enumerate(element.elements)
-                        if not (isinstance(child, (SetOffset, SetGain)) and child.bus in self.crosstalk.matrix)
-                    ),
-                    0,
-                )
+                size = next((i for i, child in enumerate(element.elements) if not self.sets_flux(child)), 0)
                 head: list[SetOffset | SetGain] = element.elements[:size]  # type: ignore[assignment]
                 moved = self.exit_fluxes(element, {}, own_loops=False)
                 stale = {
@@ -517,12 +514,11 @@ class _QbloxCrosstalkCompensation:
                     - {op.bus for op in head if type(op) is cls}
                     for cls in state
                 }
-                first_iteration = deepcopy(stale)
                 read = {(type(op), bus) for op in head for bus in stale[type(op)]}
-                rotated = repeating and head and self.stale_read(element.elements, stale, read)
+                rotated = repeating and head and self.stale_read(element.elements, deepcopy(stale), read)
                 # Only a rotated head is exact: any other flux set compensated with a stale bus is wrong.
                 if repeating and (
-                    bus := self.stale_read(element.elements[size if rotated else 0 :], first_iteration, set(), True)
+                    bus := self.stale_read(element.elements[size if rotated else 0 :], stale, set(), True)
                 ):
                     raise NotImplementedError(
                         f"Qblox can't handle non-linear loops with linear crosstalk: rewrite the QProgram so the loop sets {bus} before it reads it."
@@ -545,7 +541,7 @@ class _QbloxCrosstalkCompensation:
         """First bus of `stale` in `read` that time passes on before `elements` set it, in their first run. Setting the
         bus again recompensates the buses that read it. With `every_set_reads`, each flux set reads the stale buses."""
         for element in elements:
-            if isinstance(element, (SetOffset, SetGain)) and element.bus in self.crosstalk.matrix:
+            if self.sets_flux(element):
                 stale[type(element)].discard(element.bus)
                 if every_set_reads:
                     read |= {(type(element), bus) for bus in stale[type(element)]}
@@ -950,7 +946,7 @@ class _QbloxCrosstalkCompensation:
             return terms
 
         for element in block.elements:
-            rotating = rotating and isinstance(element, (SetOffset, SetGain)) and id(element) in self.flux_terms
+            rotating = rotating and id(element) in self.flux_terms
             if isinstance(element, Block):
                 # From its second iteration on, a loop starts after its body set the buses of outer loops again.
                 resets: dict[type, set[str]] = {SetOffset: set(), SetGain: set()}
@@ -991,17 +987,16 @@ class _QbloxCrosstalkCompensation:
                         )
 
             if rotating:
-                rotated.append((element, own_terms, constant, sources is current))
+                rotated.append((element, own_terms, constant, sources))
             current[operation_class, element.bus] = assign(element, own_terms, constant, sources, not rotating)
         # The head of a rotated loop moves to the end of the body to set the next iteration: its own loops one step on,
         # the rest as the body leaves them.
-        for element, own_terms, constant, constant_group in rotated:
+        for element, own_terms, constant, sources in rotated:
             loops = getattr(block, "loops", [block])
             step = sum(loop.source.step() for loop in loops if getattr(loop, "variable", None) in own_terms)
-            assign(element, own_terms, constant + step, current if constant_group else carried)
-        if rotated:
-            heads = [element for element, *_ in rotated]
-            block.elements[:] = [*(child for child in block.elements if all(child is not op for op in heads)), *heads]
+            assign(element, own_terms, constant + step, sources)
+        heads = {id(element) for element, *_ in rotated}
+        block.elements[:] = [child for child in block.elements if id(child) not in heads] + [op for op, *_ in rotated]
 
     def combine_terms(
         self,
