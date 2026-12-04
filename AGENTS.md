@@ -26,7 +26,7 @@ Qilimanjaro's quantum-control library: it builds a platform from a runcard, expr
 </important>
 
 <important if="you add, remove or upgrade dependencies">
-- Dependency audit (advisory in CI): `uv run --with pip-audit==2.10.1 --no-build-package pip-audit pip-audit`
+- Dependency audit (advisory in CI): after the locked dev sync above, run `uv run --no-sync pip-audit` to use the installed dev dependency.
 </important>
 
 <important if="you add or check changelog fragments">
