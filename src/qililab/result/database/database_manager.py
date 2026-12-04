@@ -1110,5 +1110,4 @@ def load_by_id(id: int | list[int], path: str = "~/database.ini") -> list[Measur
     try:
         return db.load_by_id(id)
     finally:
-        # This manager owns an engine of its own, which nothing else can dispose of afterwards.
         db.close()
