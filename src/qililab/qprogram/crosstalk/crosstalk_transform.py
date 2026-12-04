@@ -176,8 +176,10 @@ class _QbloxCrosstalkCompensation:
         }
         # Each variable swept in place of the user's (by id) -> the user's loop it replaces, to label the results with
         self.loop_origins: dict[str, Sweep | Parallel] = {}
-        self.rotated_blocks: set[int] = set()  # Loops (by id) set by `rotate_loop_heads`.
-        self.constant_groups: set[int] = set()  # Compensated SetOffset/SetGain (by id) whose group sets no variable.
+        # Loops (by id) set by `rotate_loop_heads`.
+        self.rotated_blocks: set[int] = set()
+        # Compensated SetOffset/SetGain (by id) whose group sets no variable.
+        self.constant_groups: set[int] = set()
 
         self.non_lin_flux_vector: NonLinearFluxVector | None = None
         if isinstance(crosstalk, NonLinearCrosstalkMatrix):
@@ -957,7 +959,7 @@ class _QbloxCrosstalkCompensation:
                         term
                         for term in terms
                         if (cls, origin := self.bus_variable_origin[term]) not in replaced
-                        and not self.variable_buses.get((cls, origin), {""}) <= resets[cls]
+                        and self.variable_buses.get((cls, origin), {""}) > resets[cls]
                     ]
                     for (cls, bus), terms in current.items()
                 }

@@ -436,8 +436,9 @@ def test_flux_inside_an_if_trigger_raises(operation):
     with qp.if_trigger(expected_wait_time_ns=1000):
         getattr(qp, operation)("flux1", Square(0.1, 100) if operation == "play" else 0.1)
         qp.wait("flux1", 100)
+    crosstalk = make_crosstalk(np.linalg.inv(COUPLED))
     with pytest.raises(NotImplementedError, match="inside a conditional block"):
-        qp.with_crosstalk_qblox(make_crosstalk(COUPLED))
+        qp.with_crosstalk_qblox(crosstalk)
 
 
 @pytest.mark.parametrize("sweep", ["from_values", "from_range"])
@@ -447,8 +448,9 @@ def test_flux_swept_without_linspace_raises(sweep):
     with getattr(qp.sweep(x), sweep)(*([[0, 0.02, 0.1]] if sweep == "from_values" else [0, 0.2, 0.1])):
         qp.set_offset("flux1", x)
         qp.wait("flux1", 100)
+    crosstalk = make_crosstalk(np.linalg.inv(COUPLED))
     with pytest.raises(NotImplementedError, match="from_linspace"):
-        qp.with_crosstalk_qblox(make_crosstalk(COUPLED))
+        qp.with_crosstalk_qblox(crosstalk)
 
 
 def test_flux_variable_without_a_loop_raises():
@@ -456,8 +458,9 @@ def test_flux_variable_without_a_loop_raises():
     x = qp.variable("x")
     qp.set_offset("flux1", x)
     qp.wait("flux1", 100)
+    crosstalk = make_crosstalk(np.linalg.inv(COUPLED))
     with pytest.raises(NotImplementedError, match="enclosing from_linspace loop: 'x'"):
-        qp.with_crosstalk_qblox(make_crosstalk(COUPLED))
+        qp.with_crosstalk_qblox(crosstalk)
 
 
 def test_flux_read_stale_in_the_first_iteration_raises():
@@ -470,7 +473,8 @@ def test_flux_read_stale_in_the_first_iteration_raises():
             qp.wait("flux1", 100)
             qp.set_offset("flux2", 0.3)
             qp.wait("flux1", 100)
+    crosstalk = make_crosstalk(np.linalg.inv(COUPLED))
     with pytest.raises(
         NotImplementedError, match="non-linear loops with linear crosstalk: rewrite the QProgram so the loop sets flux2"
     ):
-        qp.with_crosstalk_qblox(make_crosstalk(COUPLED))
+        qp.with_crosstalk_qblox(crosstalk)
