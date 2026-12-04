@@ -13,7 +13,6 @@ import numpy as np
 import pytest
 from sqlalchemy import Row, select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
-from sqlalchemy.orm import close_all_sessions
 
 from qililab.qprogram import Calibration
 from qililab.result.database.database_autocal import AutocalMeasurement
@@ -50,9 +49,7 @@ def postgres_manager(request, tmp_path):
         yield manager, model
     finally:
         if manager is not None:
-            # head/tail create short-lived ORM sessions without a context manager.
-            close_all_sessions()
-            manager.engine.dispose()
+            manager.close()
         with admin.connect() as connection:
             connection.execute(text(f'DROP DATABASE "{database}" WITH (FORCE)'))
         admin.dispose()
@@ -81,10 +78,12 @@ def test_postgresql_measurement_and_fitting_round_trip(postgres_manager, tmp_pat
         ):
             for light in (False, True):
                 rows = read(light_read=light, order_limit=None, exp_name="integration")
+                assert manager.engine.pool.checkedout() == 0
                 assert isinstance(rows[0], Row if light else Measurement)
                 assert [row.measurement_id for row in rows] == ordered_ids
                 assert read(light_read=light, order_limit=1)[0].measurement_id == ordered_ids[0]
                 frame = read(light_read=light, pandas_output=True, order_limit=None)
+                assert manager.engine.pool.checkedout() == 0
                 assert frame["measurement_id"].tolist() == ordered_ids
                 assert frame["experiment_name"].tolist() == ["integration", "integration"]
                 assert read(light_read=light, exp_name="missing") == []

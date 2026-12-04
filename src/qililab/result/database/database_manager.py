@@ -33,7 +33,6 @@ from qililab.utils.serialization import serialize
 
 if TYPE_CHECKING:
     from pandas import DataFrame
-    from sqlalchemy.engine import Connection
     from sqlalchemy.orm import Query
 
     from qililab.platform.platform import Platform
@@ -55,12 +54,38 @@ _QueryResult = TypeVar("_QueryResult")
 
 
 def _read_query(
-    query: "Query[_QueryResult]", con: "Connection", pandas_output: bool
+    query: "Query[_QueryResult]", session: Session, pandas_output: bool
 ) -> "DataFrame | list[_QueryResult]":
     """Materialize a model or projected-row query in the requested output format."""
     if pandas_output:
-        return read_sql(query.statement, con=con)
+        return read_sql(query.statement, con=session.connection())
     return query.all()
+
+
+# Columns read when ``light_read`` is set: the heavy columns are replaced by a boolean flag.
+_LIGHT_READ_ENTITIES = (
+    Measurement.measurement_id,
+    Measurement.sequence_id,
+    Measurement.experiment_name,
+    Measurement.optional_identifier,
+    Measurement.start_time,
+    Measurement.end_time,
+    Measurement.run_length,
+    Measurement.experiment_completed,
+    Measurement.cooldown,
+    Measurement.sample_name,
+    Measurement.result_path,
+    Measurement.created_by,
+    Measurement.target,
+    Measurement.secondary_source,
+    Measurement.bus_mapping,
+    (Measurement.qprogram != "null").label("has_qprogram"),
+    (Measurement.platform != "null").label("has_platform"),
+    (Measurement.calibration != "null").label("has_calibration"),
+    (Measurement.debug_file != "null").label("has_debug"),
+    (Measurement.dc_offsets != "null").label("has_dc_offsets"),
+    (Measurement.flux_offsets != "null").label("has_flux_offsets"),
+)
 
 
 def _is_database_schema(value: object) -> TypeGuard[DatabaseSchema]:
@@ -138,6 +163,21 @@ class DatabaseManager:
             self.base_path_local = config["base_path_local"]
             self.base_path_share = config["base_path_shared"]
             self.folder_path = config["data_write_folder"]
+
+    def close(self) -> None:
+        """Dispose of the engine, closing every connection it keeps in its pool.
+
+        The manager stays usable: a later call opens a new pool. Call it when you are done with the manager
+        (or use it as a context manager) so a long-lived process, such as a notebook kernel, does not keep
+        idle connections open on the server.
+        """
+        self.engine.dispose()
+
+    def __enter__(self) -> "DatabaseManager":
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
 
     @_requires_schema("measurements")
     def set_sample_and_cooldown(self, sample: str, cooldown: str | None = None):
@@ -393,9 +433,9 @@ class DatabaseManager:
                 .order_by(Measurement.measurement_id)
                 .all()
             )
-            for meas in measurement_by_id_list:
-                self._rewrite_result_path(meas)
-            return measurement_by_id_list
+        for meas in measurement_by_id_list:
+            self._rewrite_result_path(meas)
+        return measurement_by_id_list
 
     @_requires_schema("autocal")
     def load_calibration_by_id(self, id: int) -> AutocalMeasurement:
@@ -553,8 +593,8 @@ class DatabaseManager:
             light_read (bool, optional): If True, load only a subset of the columns. Replace heavy columns Platform and Qprogram by True or False. Defaults to False.
             since_id (int | None, optional): If provided, only load measurements with measurement_id greater than since_id. Defaults to None.
         """
-        with self.engine.connect() as con:
-            query = self.session().query(Measurement)
+        with self.session() as running_session:
+            query = running_session.query(Measurement)
 
             if current_sample and self.current_sample:
                 query = query.filter(Measurement.sample_name == self.current_sample)
@@ -569,35 +609,11 @@ class DatabaseManager:
             else:
                 query = query.order_by(Measurement.measurement_id.desc())
 
-            Measurement.platform.isnot
             if light_read:
-                # Note that some columns are missing that currently are not being used
-                row_query = query.with_entities(
-                    Measurement.measurement_id,
-                    Measurement.sequence_id,
-                    Measurement.experiment_name,
-                    Measurement.optional_identifier,
-                    Measurement.start_time,
-                    Measurement.end_time,
-                    Measurement.run_length,
-                    Measurement.experiment_completed,
-                    Measurement.cooldown,
-                    Measurement.sample_name,
-                    Measurement.result_path,
-                    Measurement.created_by,
-                    Measurement.target,
-                    Measurement.secondary_source,
-                    Measurement.bus_mapping,
-                    (Measurement.qprogram != "null").label("has_qprogram"),
-                    (Measurement.platform != "null").label("has_platform"),
-                    (Measurement.calibration != "null").label("has_calibration"),
-                    (Measurement.debug_file != "null").label("has_debug"),
-                    (Measurement.dc_offsets != "null").label("has_dc_offsets"),
-                    (Measurement.flux_offsets != "null").label("has_flux_offsets"),
-                )
-                return _read_query(row_query, con, pandas_output)
+                row_query = query.with_entities(*_LIGHT_READ_ENTITIES)
+                return _read_query(row_query, running_session, pandas_output)
 
-            return _read_query(query, con, pandas_output)
+            return _read_query(query, running_session, pandas_output)
 
     @_requires_schema("measurements")
     def head(
@@ -619,8 +635,8 @@ class DatabaseManager:
             light_read (bool, optional): If True, load only a subset of the columns. Replace heavy columns Platform and Qprogram by True or False. Defaults to False.
             before_id (int | None, optional): If provided, only load measurements with measurement_id lower than since_id. Defaults to None.
         """
-        with self.engine.connect() as con:
-            query = self.session().query(Measurement)
+        with self.session() as running_session:
+            query = running_session.query(Measurement)
 
             if current_sample and self.current_sample:
                 query = query.filter(Measurement.sample_name == self.current_sample)
@@ -637,33 +653,10 @@ class DatabaseManager:
                 query = query.order_by(Measurement.measurement_id)
 
             if light_read:
-                # Note that some columns are missing that currently are not being used
-                row_query = query.with_entities(
-                    Measurement.measurement_id,
-                    Measurement.sequence_id,
-                    Measurement.experiment_name,
-                    Measurement.optional_identifier,
-                    Measurement.start_time,
-                    Measurement.end_time,
-                    Measurement.run_length,
-                    Measurement.experiment_completed,
-                    Measurement.cooldown,
-                    Measurement.sample_name,
-                    Measurement.result_path,
-                    Measurement.created_by,
-                    Measurement.target,
-                    Measurement.secondary_source,
-                    Measurement.bus_mapping,
-                    (Measurement.qprogram != "null").label("has_qprogram"),
-                    (Measurement.platform != "null").label("has_platform"),
-                    (Measurement.calibration != "null").label("has_calibration"),
-                    (Measurement.debug_file != "null").label("has_debug"),
-                    (Measurement.dc_offsets != "null").label("has_dc_offsets"),
-                    (Measurement.flux_offsets != "null").label("has_flux_offsets"),
-                )
-                return _read_query(row_query, con, pandas_output)
+                row_query = query.with_entities(*_LIGHT_READ_ENTITIES)
+                return _read_query(row_query, running_session, pandas_output)
 
-            return _read_query(query, con, pandas_output)
+            return _read_query(query, running_session, pandas_output)
 
     @_requires_schema("measurements")
     def get_qprogram(self, measurement_id: int) -> str:
@@ -1081,8 +1074,12 @@ def get_db_manager(
     return DatabaseManager(filename, database_name, database_schema=database_schema)
 
 
-def get_engine(user: str, passwd: str, host: str, port: str, database: str):
+def get_engine(user: str, passwd: str, host: str, port: str, database: str, **engine_kwargs):
     """Returns SQLalchemy engine based on user information
+
+    Pooled connections are checked before being handed out (``pool_pre_ping``) and recycled after 30 minutes,
+    so a connection dropped by the network (VPN, laptop sleep) is replaced instead of raising on the next
+    query. The connection announces itself to PostgreSQL as ``qililab`` in ``pg_stat_activity.application_name``.
 
     Args:
         user (str): SQLalchemy user
@@ -1090,9 +1087,16 @@ def get_engine(user: str, passwd: str, host: str, port: str, database: str):
         host (str): Host name
         port (str): Host port
         database (str): Database name
+        **engine_kwargs: Extra arguments for ``sqlalchemy.create_engine``, overriding the defaults above.
     """
     url = f"postgresql+psycopg2://{user}:{passwd}@{host}:{port}/{database}"
-    return create_engine(url)
+    options: dict[str, Any] = {
+        "pool_pre_ping": True,
+        "pool_recycle": 1800,
+        "connect_args": {"connect_timeout": 10, "application_name": "qililab"},
+    }
+    options.update(engine_kwargs)
+    return create_engine(url, **options)
 
 
 @overload
@@ -1114,4 +1118,7 @@ def load_by_id(id: int | list[int], path: str = "~/database.ini") -> list[Measur
     """
 
     db = get_db_manager(path)
-    return db.load_by_id(id)
+    try:
+        return db.load_by_id(id)
+    finally:
+        db.close()
