@@ -87,7 +87,6 @@ jobs:
     - name: Install dependencies
       run: >-
         uv sync --locked --group docs --all-extras --no-build --no-cache
-        --no-binary-package qblox-instruments
         --no-binary-package marshmallow-polyfield
         --require-build-hashes
 

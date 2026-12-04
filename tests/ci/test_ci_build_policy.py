@@ -99,9 +99,8 @@ def test_ci_rejects_an_unapproved_source_build_before_running_its_backend(tmp_pa
     assert not marker.exists()
 
 
-@pytest.mark.parametrize("name,version", [("qblox-instruments", "1.0.3"), ("marshmallow-polyfield", "5.11")])
-def test_only_named_exceptions_can_build(tmp_path, uv, name, version):
-    project, marker = source_project(tmp_path, name, version)
+def test_named_exception_can_build(tmp_path, uv):
+    project, marker = source_project(tmp_path, "marshmallow-polyfield", "5.11")
     result = install(uv, project)
     assert result.returncode == 0, result.stderr
     assert marker.read_text() == "executed"
@@ -123,7 +122,7 @@ def test_first_party_editable_build_remains_enabled(tmp_path, uv):
 
 
 def test_exception_cannot_resolve_an_unreviewed_build_dependency(tmp_path, uv):
-    project, marker = source_project(tmp_path, "qblox-instruments", "1.0.3", ["builder-helper==1.0"])
+    project, marker = source_project(tmp_path, "marshmallow-polyfield", "5.11", ["builder-helper==1.0"])
     wheel = tmp_path / "index/builder_helper-1.0-py3-none-any.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
         archive.writestr(
