@@ -32,6 +32,9 @@ from qililab.result.database.database_qaas import QaaS_Experiment
 from qililab.utils.serialization import serialize
 
 if TYPE_CHECKING:
+    from pandas import DataFrame
+    from sqlalchemy.orm import Query
+
     from qililab.platform.platform import Platform
     from qililab.qprogram.calibration import Calibration
     from qililab.qprogram.experiment import Experiment
@@ -47,6 +50,17 @@ _SCHEMA_MODELS: dict[DatabaseSchema, type[Measurement | AutocalMeasurement | Qaa
     "qaas": QaaS_Experiment,
 }
 _Entry = TypeVar("_Entry", bound=Measurement | AutocalMeasurement | QaaS_Experiment)
+_QueryResult = TypeVar("_QueryResult")
+
+
+def _read_query(
+    query: "Query[_QueryResult]", session: Session, pandas_output: bool
+) -> "DataFrame | list[_QueryResult]":
+    """Materialize a model or projected-row query in the requested output format."""
+    if pandas_output:
+        return read_sql(query.statement, con=session.connection())
+    return query.all()
+
 
 # Columns read when ``light_read`` is set: the heavy columns are replaced by a boolean flag.
 _LIGHT_READ_ENTITIES = (
@@ -596,11 +610,10 @@ class DatabaseManager:
                 query = query.order_by(Measurement.measurement_id.desc())
 
             if light_read:
-                query = query.with_entities(*_LIGHT_READ_ENTITIES)
+                row_query = query.with_entities(*_LIGHT_READ_ENTITIES)
+                return _read_query(row_query, running_session, pandas_output)
 
-            if pandas_output:
-                return read_sql(query.statement, con=running_session.connection())
-            return query.all()
+            return _read_query(query, running_session, pandas_output)
 
     @_requires_schema("measurements")
     def head(
@@ -640,11 +653,10 @@ class DatabaseManager:
                 query = query.order_by(Measurement.measurement_id)
 
             if light_read:
-                query = query.with_entities(*_LIGHT_READ_ENTITIES)
+                row_query = query.with_entities(*_LIGHT_READ_ENTITIES)
+                return _read_query(row_query, running_session, pandas_output)
 
-            if pandas_output:
-                return read_sql(query.statement, con=running_session.connection())
-            return query.all()
+            return _read_query(query, running_session, pandas_output)
 
     @_requires_schema("measurements")
     def get_qprogram(self, measurement_id: int) -> str:
@@ -1077,7 +1089,7 @@ def get_engine(user: str, passwd: str, host: str, port: str, database: str, **en
         database (str): Database name
         **engine_kwargs: Extra arguments for ``sqlalchemy.create_engine``, overriding the defaults above.
     """
-    url = f"postgresql://{user}:{passwd}@{host}:{port}/{database}"
+    url = f"postgresql+psycopg2://{user}:{passwd}@{host}:{port}/{database}"
     options: dict[str, Any] = {
         "pool_pre_ping": True,
         "pool_recycle": 1800,
