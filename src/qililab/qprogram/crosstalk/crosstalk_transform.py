@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, TypeGuard
 
 import numpy as np
 from qprogram import Expression, Linspace, Variable
-from qprogram.blocks import Block, Parallel, Sweep
+from qprogram.blocks import Block, Conditional, Parallel, Sweep
 from qprogram.operations import Measure, Play, SetGain, SetOffset, Sync, Wait
 from qprogram.waveforms import Arbitrary, FlatTop, IQWaveform, Square, Waveform
 from qprogram_qblox import Acquire
@@ -176,6 +176,10 @@ class _QbloxCrosstalkCompensation:
         }
         # Each variable swept in place of the user's (by id) -> the user's loop it replaces, to label the results with
         self.loop_origins: dict[str, Sweep | Parallel] = {}
+        # Loops (by id) set by `rotate_loop_heads`.
+        self.rotated_blocks: set[int] = set()
+        # Compensated SetOffset/SetGain (by id) whose group sets no variable.
+        self.constant_groups: set[int] = set()
 
         self.non_lin_flux_vector: NonLinearFluxVector | None = None
         if isinstance(crosstalk, NonLinearCrosstalkMatrix):
@@ -186,6 +190,8 @@ class _QbloxCrosstalkCompensation:
 
     def compensate(self) -> None:
         """Rewrite the program."""
+        if self.non_lin_flux_vector is None:
+            self.rotate_loop_heads(self.program.body, {SetOffset: {}, SetGain: {}})
         self.traverse(self.program.body)
         if self.non_lin_flux_vector is not None:
             corrected_elements, _ = self.handle_non_linear(
@@ -248,6 +254,16 @@ class _QbloxCrosstalkCompensation:
         for i, element in enumerate(block.elements):
             if isinstance(element, MeasureReset) and not _has_named_waveform(element):
                 raise TypeError("qprogram.measure_reset() cannot be used in conjunction with crosstalk compensation.")
+            if (
+                non_lin_flux_vector is None
+                and isinstance(element, (IfTrigger, Conditional))
+                and any(
+                    (isinstance(node, (SetOffset, SetGain)) or _is_qblox_play(node))
+                    and node.bus in self.crosstalk.matrix
+                    for node in element.walk()
+                )
+            ):
+                raise NotImplementedError("Crosstalk compensation can't set flux inside a conditional block.")
             if (
                 isinstance(element, (SetOffset, SetGain)) or _is_qblox_play(element)
             ) and element.bus in self.crosstalk.matrix:
@@ -323,7 +339,20 @@ class _QbloxCrosstalkCompensation:
                     self.non_lin_play_waveforms.append(non_lin_flux_vector.get_corrected_play(non_lin_play_dict))
                     self.non_lin_offsets.append(non_lin_flux_vector.get_corrected_offsets())
                     non_lin_play_dict = {}
-                self.traverse(element, deepcopy(crosstalk_elements.flux_vector))
+                body_exit = self.exit_fluxes(element, {}) if non_lin_flux_vector is None else None
+                if body_exit is not None:
+                    for key in (str(SetOffset), str(SetGain)):
+                        crosstalk_elements.restart_flux_vector(key, check_after_loop=True)
+                entry = deepcopy(crosstalk_elements.flux_vector)
+                # A rotated head runs at the end of the body where the block's own loops are still at the current point.
+                if body_exit is not None and element.REPEATS:
+                    for operation_class, values in self.exit_fluxes(
+                        element, {}, id(element) not in self.rotated_blocks
+                    ).items():
+                        for bus, value in values.items():
+                            key = str(operation_class)
+                            entry[key] = self.handle_flux_vector(entry[key], operation_class(bus, value))
+                self.traverse(element, entry)
 
                 if variable_list is not None and any(variable in self.parallel_loops for variable in variable_list):
                     loop_list: list[Sweep] = []
@@ -344,10 +373,18 @@ class _QbloxCrosstalkCompensation:
                         new_block: Block = loop_list[0] if len(loop_list) == 1 else Parallel(loop_list)
                         new_block.elements[:] = element.elements
                         block.elements[i] = new_block
+                        if id(element) in self.rotated_blocks:
+                            self.rotated_blocks.add(id(new_block))
                         for loop in loop_list:
                             self.loop_origins[loop.variable.id] = element  # type: ignore[assignment]
                     self.active_loops = self.active_loops[:-1]
                     self.loop_depths = self.loop_depths[:-1]
+                for operation_class, values in (body_exit or {}).items():
+                    for bus, value in values.items():
+                        key = str(operation_class)
+                        crosstalk_elements.flux_vector[key] = self.handle_flux_vector(
+                            crosstalk_elements.flux_vector[key], operation_class(bus, value)
+                        )
 
         if non_lin_flux_vector is None:
             self.handle_crosstalk_element(block=block, crosstalk_elements=crosstalk_elements)
@@ -405,6 +442,10 @@ class _QbloxCrosstalkCompensation:
                     self.bus_loop_depth[element.bus] = depth
                 self.variable_buses.setdefault((type(element), envelope), set()).add(element.bus)
                 envelope = np.asarray(variable_loop.source.values(), dtype=float)  # type: ignore[union-attr]
+            else:
+                raise NotImplementedError(
+                    f"Crosstalk compensation needs flux variables swept by an enclosing from_linspace loop: {envelope.id!r}."
+                )
         envelope_is_array = isinstance(envelope, np.ndarray) and envelope.ndim > 0
         # The bus being set is replaced, so its previous value doesn't count.
         existing_arrays = [
@@ -424,6 +465,95 @@ class _QbloxCrosstalkCompensation:
         else:
             flux_vector[element.bus] = envelope  # type: ignore[assignment]
         return flux_vector
+
+    def sets_flux(self, element: Block | Operation) -> TypeGuard[SetOffset | SetGain]:
+        """Whether `element` is a `set_offset` or `set_gain` on a crosstalk bus."""
+        return isinstance(element, (SetOffset, SetGain)) and element.bus in self.crosstalk.matrix
+
+    def exit_fluxes(
+        self, block: Block, finals: dict[Variable, float], own_loops: bool = True
+    ) -> dict[type, dict[str, float | Expression]]:
+        """Last flux of each crosstalk bus inside `block`, with its loop variables at their final value (with
+        `own_loops` False, only those of the blocks inside it)."""
+        loops = [loop for loop in getattr(block, "loops", [block]) if isinstance(loop, Sweep) and own_loops]
+        finals = {**finals, **{loop.variable: float(loop.source.values()[-1]) for loop in loops}}
+        last: dict[type, dict[str, float | Expression]] = {SetOffset: {}, SetGain: {}}
+        for element in block.elements:
+            if isinstance(element, Block):
+                for operation_class, values in self.exit_fluxes(element, finals).items():
+                    last[operation_class].update(values)
+            elif self.sets_flux(element):
+                last[type(element)][element.bus] = finals.get(value := _flux_value(element), value)  # type: ignore[call-overload]
+        return last
+
+    def rotate_loop_heads(self, block: Block, state: dict[type, dict[str, float | Expression]]) -> None:
+        """Sets before a loop its head for the first iteration if it starts from other flux
+        (see `assemble_flux_operations`)."""
+        index = 0
+        while index < len(block.elements):
+            element = block.elements[index]
+            if self.sets_flux(element):
+                state[type(element)][element.bus] = _flux_value(element)
+            elif isinstance(element, Block):
+                body_exit = self.exit_fluxes(element, {})
+                repeating = element.REPEATS
+                self.rotate_loop_heads(
+                    element, {cls: {**state[cls], **(body_exit[cls] if repeating else {})} for cls in state}
+                )
+                # The flux operations the body starts with, if something else follows them.
+                size = next((i for i, child in enumerate(element.elements) if not self.sets_flux(child)), 0)
+                head: list[SetOffset | SetGain] = element.elements[:size]  # type: ignore[assignment]
+                moved = self.exit_fluxes(element, {}, own_loops=False)
+                stale = {
+                    cls: {
+                        bus
+                        for bus, exit_value in moved[cls].items()
+                        if (entry_value := state[cls].get(bus, 0.0)) is not exit_value
+                        and not (
+                            np.isscalar(entry_value) and np.isscalar(exit_value) and np.isclose(entry_value, exit_value)
+                        )
+                    }
+                    - {op.bus for op in head if type(op) is cls}
+                    for cls in state
+                }
+                read = {(type(op), bus) for op in head for bus in stale[type(op)]}
+                rotated = repeating and head and self.stale_read(element.elements, deepcopy(stale), read)
+                # Only a rotated head is exact: any other flux set compensated with a stale bus is wrong.
+                if repeating and (
+                    bus := self.stale_read(element.elements[size if rotated else 0 :], stale, set(), True)
+                ):
+                    raise NotImplementedError(
+                        f"Qblox can't handle non-linear loops with linear crosstalk: rewrite the QProgram so the loop sets {bus} before it reads it."
+                    )
+                if rotated:
+                    loops = [loop for loop in getattr(element, "loops", [element]) if isinstance(loop, Sweep)]
+                    starts: dict = {loop.variable: float(loop.source.values()[0]) for loop in loops}
+                    prologue = [type(op)(op.bus, starts.get(value := _flux_value(op), value)) for op in head]
+                    epilogue = [cls(bus, value) for cls, values in body_exit.items() for bus, value in values.items()]
+                    block.elements[index : index + 1] = [*prologue, element, *epilogue]
+                    self.rotated_blocks.add(id(element))
+                    index += len(prologue) + len(epilogue)
+                for cls, values in body_exit.items():
+                    state[cls].update(values)
+            index += 1
+
+    def stale_read(
+        self, elements: list, stale: dict[type, set[str]], read: set[tuple[type, str]], every_set_reads: bool = False
+    ) -> str | None:
+        """First bus of `stale` in `read` that time passes on before `elements` set it, in their first run. Setting the
+        bus again recompensates the buses that read it. With `every_set_reads`, each flux set reads the stale buses."""
+        for element in elements:
+            if self.sets_flux(element):
+                stale[type(element)].discard(element.bus)
+                if every_set_reads:
+                    read |= {(type(element), bus) for bus in stale[type(element)]}
+            if isinstance(element, Block) and (bus := self.stale_read(element.elements, stale, read, every_set_reads)):
+                return bus
+            if isinstance(element, (Wait, Sync, Acquire, Measure, MeasureReset, *_PLAYS)) and (
+                bus := next((read_bus for cls, read_bus in read if read_bus in stale[cls]), None)
+            ):
+                return bus
+        return None
 
     def handle_crosstalk_element(self, block: Block, crosstalk_elements: CrosstalkElements) -> Block:
         """Rewrite ``block`` for crosstalk compensation.
@@ -526,7 +656,8 @@ class _QbloxCrosstalkCompensation:
             tuple[SetOffset | SetGain, list[Variable]]: The operation and its loop terms.
         """
         terms: list[Variable] = []
-        if isinstance(bias_vector, np.ndarray):
+        has_variable = any(isinstance(_flux_value(elements[i]), Variable) for i in element_group)
+        if isinstance(bias_vector, np.ndarray) and has_variable:
             value = _flux_value(element)
             variable = (
                 value
@@ -556,7 +687,10 @@ class _QbloxCrosstalkCompensation:
                         terms.append(cross_variable)
                         self.block_variables[var].append(cross_variable)
 
-        return type(element)(bus, terms[0] if terms else 0.0), terms
+        operation = type(element)(bus, terms[0] if terms else 0.0)
+        if not has_variable:
+            self.constant_groups.add(id(operation))
+        return operation, terms
 
     def flux_constant(self, flux_vector: FluxVector) -> dict[str, float]:
         """The bias with every swept bus at 0: the part of the bias that doesn't change with any loop.
@@ -796,10 +930,37 @@ class _QbloxCrosstalkCompensation:
         current = {key: list(terms) for key, terms in carried.items()}
         # (operation class, loop variable) whose buses have been set again in this block.
         replaced: set[tuple[type, Variable]] = set()
+        rotating, rotated = id(block) in self.rotated_blocks, []
+
+        def assign(element, own_terms, constant, sources, write=True):  # type: ignore[no-untyped-def]
+            key = (type(element), element.bus)
+            terms = own_terms + [
+                term
+                for term in sources.get(key, [])
+                if (key[0], self.bus_variable_origin[term]) not in replaced and term not in own_terms
+            ]
+            if write:
+                value = self.combine_terms(terms, constant, ancestors, shifted_loops)
+                if isinstance(element, SetOffset):
+                    element.offset_path0 = value
+                else:
+                    element.gain = value
+            return terms
+
         for element in block.elements:
+            rotating = rotating and id(element) in self.flux_terms
             if isinstance(element, Block):
+                # From its second iteration on, a loop starts after its body set the buses of outer loops again.
+                resets: dict[type, set[str]] = {SetOffset: set(), SetGain: set()}
+                for node in (child for child in element.walk() if element.REPEATS and id(child) in self.flux_terms):
+                    resets[type(node)] |= self.flux_terms[id(node)][2]
                 active = {
-                    (cls, bus): [term for term in terms if (cls, self.bus_variable_origin[term]) not in replaced]
+                    (cls, bus): [
+                        term
+                        for term in terms
+                        if (cls, origin := self.bus_variable_origin[term]) not in replaced
+                        and self.variable_buses.get((cls, origin), {""}) - resets[cls]
+                    ]
                     for (cls, bus), terms in current.items()
                 }
                 self.assemble_flux_operations(element, active, ancestors, shifted_loops)
@@ -809,7 +970,9 @@ class _QbloxCrosstalkCompensation:
 
             own_terms, constant, group_buses = self.flux_terms.pop(id(element))
             operation_class = type(element)
-            for (cls, _), terms in carried.items():
+            # A group without a variable keeps the loops set earlier in this block too.
+            sources = current if id(element) in self.constant_groups else carried
+            for (cls, _), terms in sources.items():
                 if cls is not operation_class:
                     continue
                 for term in terms:
@@ -825,19 +988,17 @@ class _QbloxCrosstalkCompensation:
                             f"block sets {sorted(reset)} again. Set all of them in the inner block, or none."
                         )
 
-            key = (operation_class, element.bus)
-            inherited = [
-                term
-                for term in carried.get(key, [])
-                if (operation_class, self.bus_variable_origin[term]) not in replaced and term not in own_terms
-            ]
-            terms = own_terms + inherited
-            value = self.combine_terms(terms, constant, ancestors, shifted_loops)
-            if isinstance(element, SetOffset):
-                element.offset_path0 = value
-            else:
-                element.gain = value
-            current[key] = terms
+            if rotating:
+                rotated.append((element, own_terms, constant, sources))
+            current[operation_class, element.bus] = assign(element, own_terms, constant, sources, not rotating)
+        # The head of a rotated loop moves to the end of the body to set the next iteration: its own loops one step on,
+        # the rest as the body leaves them.
+        for element, own_terms, constant, sources in rotated:
+            loops = getattr(block, "loops", [block])
+            step = sum(loop.source.step() for loop in loops if getattr(loop, "variable", None) in own_terms)
+            assign(element, own_terms, constant + step, sources)
+        heads = {id(element) for element, *_ in rotated}
+        block.elements[:] = [child for child in block.elements if id(child) not in heads] + [op for op, *_ in rotated]
 
     def combine_terms(
         self,
@@ -1063,7 +1224,8 @@ def apply_crosstalk_qblox(
     Raises:
         TypeError: If the QProgram uses ``qp.qblox.measure_reset()``.
         NotImplementedError: If a loop sweeping flux has a single point, if more than two loops sweep flux on one bus
-            at the same time, or if an inner block sets only some of the buses an outer loop sweeps together.
+            at the same time, if an inner block sets only some of the buses an outer loop sweeps together, or if a loop
+            reads flux that differs between its first and later iterations.
         ValueError: If the plays compensated together have different ``wait_time`` or FlatTop parameters.
     """
     copied_qprogram = deepcopy(qprogram)

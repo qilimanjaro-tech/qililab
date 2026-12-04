@@ -12,7 +12,7 @@ from qprogram.waveforms import Square
 from qililab.qprogram import QProgram
 from qililab.qprogram.crosstalk.crosstalk_matrix import CrosstalkMatrix
 from qililab.qprogram.compilers.qblox_compiler import QbloxCompiler
-from tests.qprogram.crosstalk.crosstalk_simulation import assert_compensated
+from tests.qprogram.crosstalk.crosstalk_simulation import assert_compensated, simulate
 
 BUSES = ["flux1", "flux2"]
 COUPLED = [[1, 0.5], [0.5, 1]]
@@ -183,6 +183,66 @@ def park_then_nested_sweep():
     return qp
 
 
+def two_sweeps(nested: bool):
+    qp = QProgram()
+    x = qp.variable("x")
+    y = qp.variable("y")
+    with qp.sweep(x).from_linspace(0, 0.1, 3):
+        qp.set_offset("flux1", x)
+        qp.wait("flux1", 100)
+        if nested:
+            with qp.sweep(y).from_linspace(0, 0.1, 3):
+                qp.set_offset("flux2", y)
+                qp.wait("flux1", 100)
+    if not nested:
+        with qp.sweep(y).from_linspace(0, 0.1, 3):
+            qp.set_offset("flux2", y)
+            qp.wait("flux1", 100)
+    return qp
+
+
+def loop_reads_a_bus_before_sweeping_it():
+    qp = QProgram()
+    x = qp.variable("x")
+    with qp.sweep(x).from_linspace(0, 0.2, 3):
+        qp.set_offset("flux2", 0.05)
+        qp.wait("flux1", 100)
+        qp.set_offset("flux1", x)
+        qp.wait("flux1", 100)
+    return qp
+
+
+def inner_loop_sets_again_the_bus_the_outer_loop_sweeps():
+    qp = QProgram()
+    x = qp.variable("x")
+    y = qp.variable("y")
+    with qp.sweep(x).from_linspace(0, 0.2, 3):
+        qp.set_offset("flux1", x)
+        qp.wait("flux1", 100)
+        with qp.sweep(y).from_linspace(0, 0.2, 3):
+            qp.set_offset("flux2", y)
+            qp.wait("flux1", 100)
+            qp.set_offset("flux1", 0.3)
+            qp.wait("flux1", 100)
+    return qp
+
+
+def inner_head_followed_by_a_block():
+    qp = QProgram()
+    x = qp.variable("x")
+    y = qp.variable("y")
+    with qp.sweep(x).from_linspace(0, 0.2, 3):
+        qp.set_offset("flux1", x)
+        qp.wait("flux1", 100)
+        with qp.sweep(y).from_linspace(0, 0.2, 3):
+            qp.set_offset("flux2", y)
+            with qp.block():
+                qp.wait("flux1", 100)
+            qp.set_offset("flux1", 0.3)
+            qp.wait("flux1", 100)
+    return qp
+
+
 @pytest.mark.parametrize(
     "build",
     [
@@ -199,6 +259,9 @@ def park_then_nested_sweep():
         inner_parallel_sweeps_the_same_bus_again_with_more_points,
         inner_parallel_of_two_loops_sweeps_both_buses_again,
         park_then_nested_sweep,
+        loop_reads_a_bus_before_sweeping_it,
+        inner_loop_sets_again_the_bus_the_outer_loop_sweeps,
+        inner_head_followed_by_a_block,
     ],
 )
 @pytest.mark.parametrize(
@@ -312,4 +375,106 @@ def test_three_loops_on_one_bus_raise_a_clear_error():
     dense = [[1, 0.2, 0.05], [0.1, 1, 0.15], [0.03, 0.12, 1]]
     crosstalk = make_crosstalk(dense, buses=buses)
     with pytest.raises(NotImplementedError, match="at most two loops"):
+        qp.with_crosstalk_qblox(crosstalk)
+
+
+def test_flux_state_carries_to_the_next_block():
+    """The flux a loop leaves behind is used by the block after it."""
+    crosstalk = make_crosstalk([[1, 0.2], [0.1, 1]])
+    check(lambda: two_sweeps(nested=False), crosstalk)
+    first_wait_of_second_loop = simulate(two_sweeps(nested=False).with_crosstalk_qblox(crosstalk), BUSES)[3]
+    assert first_wait_of_second_loop["offset"]["flux1"] == pytest.approx(0.1 / 0.98)
+
+
+def test_outer_loop_sees_the_inner_loop_flux_state():
+    """Outer-loop iterations start from the flux the inner loop leaves behind, and the first one from the flux
+    before the loop."""
+    crosstalk = make_crosstalk([[1, 0.2], [0.1, 1]])
+    check(lambda: two_sweeps(nested=True), crosstalk)
+    snapshots = simulate(two_sweeps(nested=True).with_crosstalk_qblox(crosstalk), BUSES)
+    assert (snapshots[0]["offset"]["flux1"], snapshots[0]["offset"]["flux2"]) == pytest.approx((0.0, 0.0))
+    assert snapshots[4]["offset"]["flux1"] == pytest.approx(0.03 / 0.98)
+    assert snapshots[4]["offset"]["flux2"] == pytest.approx(0.095 / 0.98)
+
+
+def test_first_iteration_of_an_average():
+    def build():
+        qp = QProgram()
+        with qp.average(3):
+            qp.set_offset("flux1", 0.1)
+            qp.wait("flux1", 100)
+            qp.set_offset("flux2", 0.2)
+            qp.wait("flux1", 100)
+        return qp
+
+    check(build, make_crosstalk(np.linalg.inv(COUPLED)))
+
+
+@pytest.mark.parametrize("operation", ["set_offset", "set_gain"])
+def test_constant_flux_after_a_loop_flux(operation):
+    """A constant flux set after a flux swept by the loop keeps that loop's contribution."""
+
+    def build():
+        qp = QProgram()
+        x = qp.variable("x")
+        with qp.sweep(x).from_linspace(0, 0.1, 3):
+            getattr(qp, operation)("flux1", x)
+            qp.wait("flux1", 100)
+            with qp.block():
+                getattr(qp, operation)("flux2", 0.3)
+                qp.wait("flux1", 100)
+        return qp
+
+    crosstalk = make_crosstalk(np.linalg.inv(COUPLED))
+    quantity = "gain" if operation == "set_gain" else "offset"
+    assert_compensated(build(), build().with_crosstalk_qblox(crosstalk), crosstalk, quantity)
+
+
+@pytest.mark.parametrize("operation", ["set_offset", "set_gain", "play"])
+def test_flux_inside_an_if_trigger_raises(operation):
+    qp = QProgram()
+    with qp.if_trigger(expected_wait_time_ns=1000):
+        getattr(qp, operation)("flux1", Square(0.1, 100) if operation == "play" else 0.1)
+        qp.wait("flux1", 100)
+    crosstalk = make_crosstalk(np.linalg.inv(COUPLED))
+    with pytest.raises(NotImplementedError, match="inside a conditional block"):
+        qp.with_crosstalk_qblox(crosstalk)
+
+
+@pytest.mark.parametrize("sweep", ["from_values", "from_range"])
+def test_flux_swept_without_linspace_raises(sweep):
+    qp = QProgram()
+    x = qp.variable("x")
+    with getattr(qp.sweep(x), sweep)(*([[0, 0.02, 0.1]] if sweep == "from_values" else [0, 0.2, 0.1])):
+        qp.set_offset("flux1", x)
+        qp.wait("flux1", 100)
+    crosstalk = make_crosstalk(np.linalg.inv(COUPLED))
+    with pytest.raises(NotImplementedError, match="from_linspace"):
+        qp.with_crosstalk_qblox(crosstalk)
+
+
+def test_flux_variable_without_a_loop_raises():
+    qp = QProgram()
+    x = qp.variable("x")
+    qp.set_offset("flux1", x)
+    qp.wait("flux1", 100)
+    crosstalk = make_crosstalk(np.linalg.inv(COUPLED))
+    with pytest.raises(NotImplementedError, match="enclosing from_linspace loop: 'x'"):
+        qp.with_crosstalk_qblox(crosstalk)
+
+
+def test_flux_read_stale_in_the_first_iteration_raises():
+    qp = QProgram()
+    a, b = qp.variable("a"), qp.variable("b")
+    with qp.sweep(a).from_linspace(0, 0.1, 3):
+        qp.wait("flux1", 100)
+        with qp.sweep(b).from_linspace(0, 0.1, 3):
+            qp.set_offset("flux1", b)
+            qp.wait("flux1", 100)
+            qp.set_offset("flux2", 0.3)
+            qp.wait("flux1", 100)
+    crosstalk = make_crosstalk(np.linalg.inv(COUPLED))
+    with pytest.raises(
+        NotImplementedError, match="non-linear loops with linear crosstalk: rewrite the QProgram so the loop sets flux2"
+    ):
         qp.with_crosstalk_qblox(crosstalk)
