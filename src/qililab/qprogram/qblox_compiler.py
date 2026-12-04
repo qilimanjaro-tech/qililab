@@ -1276,7 +1276,11 @@ class QbloxCompiler:
             delay_diff = (max_delay - self._buses[bus].delay) if include_delay else 0
             duration_diff = (max_duration - current_duration) + delay_diff
             if duration_diff > 0:
-                self._handle_add_waits(bus=bus, duration=duration_diff)
+                if duration_diff < INST_MIN_WAIT:
+                    # Too short for a wait of its own: extend the bus's previous instruction instead.
+                    self._fold_short_gap_into_previous_instruction(bus=bus, gap=duration_diff, buses=buses)
+                else:
+                    self._handle_add_waits(bus=bus, duration=duration_diff)
                 # Only update static_duration once; if duration_attr == duration_since_sync, do not
                 # increment static_duration (it represents total compiled time).
                 if duration_attr == "static_duration":
@@ -1289,6 +1293,63 @@ class QbloxCompiler:
                         if non_synced_bus not in buses:
                             self._buses[non_synced_bus].duration_since_sync += -max_duration
                     self._buses[bus].duration_since_sync += duration_diff
+
+    # Instructions whose duration can absorb a gap shorter than the minimum wait. Their duration is the last argument.
+    _GAP_FOLDABLE_INSTRUCTIONS = (
+        QPyInstructions.Wait,
+        QPyInstructions.Play,
+        QPyInstructions.Acquire,
+        QPyInstructions.AcquireWeighed,
+        QPyInstructions.UpdParam,
+    )
+    # Parameter updates take no time and only apply at the next real-time instruction, so a gap can be folded into
+    # the instruction before them.
+    _ZERO_TIME_PARAMETER_INSTRUCTIONS = (
+        QPyInstructions.SetMrk,
+        QPyInstructions.SetFreq,
+        QPyInstructions.SetPh,
+        QPyInstructions.SetPhDelta,
+        QPyInstructions.SetAwgGain,
+        QPyInstructions.SetAwgOffs,
+        QPyInstructions.ResetPh,
+        QPyInstructions.ConversionInstruction,
+    )
+
+    def _fold_short_gap_into_previous_instruction(self, bus: str, gap: int, buses: set[str]) -> None:
+        """Make a bus catch up by a gap shorter than the minimum wait, without adding a wait.
+
+        Q1ASM can't wait less than ``INST_MIN_WAIT`` ns, so the gap is added to the duration of the bus's previous
+        ``wait``, ``play``, ``acquire`` or ``upd_param`` in the current block (e.g. ``play 0, 1, 52`` becomes
+        ``play 0, 1, 54``). Parameter updates in between are skipped, since they take no time.
+
+        Args:
+            bus (str): The bus that has to catch up.
+            gap (int): The gap in ns, between 1 and ``INST_MIN_WAIT - 1``.
+            buses (set[str]): The buses being synced, to name them in the error.
+
+        Raises:
+            ValueError: If the current block has no previous instruction on the bus whose duration can take the gap.
+        """
+        block = self._buses[bus].qpy_block_stack[-1]
+        body_start = block._len_block_prologue
+        body_end = len(block.components) - block._len_block_epilogue
+        for index in range(body_end - 1, body_start - 1, -1):
+            instruction = block.components[index]
+            if isinstance(instruction, self._ZERO_TIME_PARAMETER_INSTRUCTIONS):
+                continue
+            if isinstance(instruction, self._GAP_FOLDABLE_INSTRUCTIONS):
+                *other_arguments, duration = instruction.arguments
+                if isinstance(duration, int) and duration + gap <= INST_MAX_WAIT:
+                    folded = type(instruction)(*other_arguments, duration + gap)
+                    folded.comment = instruction.comment
+                    block.components[index] = folded
+                    return
+            break
+        raise ValueError(
+            f"Cannot sync buses {sorted(buses)}: bus '{bus}' is {gap} ns behind, which is shorter than the minimum "
+            f"wait of {INST_MIN_WAIT} ns, and it has no previous wait, play or acquire in this block to extend. "
+            f"Make the durations before this sync differ by 0 or by at least {INST_MIN_WAIT} ns."
+        )
 
     def _handle_dynamic_sync(self, buses: set[str], include_delay: bool = False) -> None:
         #  TODO: Implement the case where two buses use the time variable - this will require an additional check similar to the one currently done between the maximum time of the other buses (now we ocmpare the max static and the dynamic,
