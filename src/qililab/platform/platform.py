@@ -1683,9 +1683,17 @@ class Platform:
             QProgramResults: The results of the execution. ``QProgramResults.results()`` returns a list of dictionary (``dict[str, list[Result]]``) of measurement results.
             Each element of the list corresponds to a sequencer.
             The keys correspond to the buses a measurement were performed upon, and the values are the list of measurement results in chronological order.
+
+        Raises:
+            NotImplementedError: If a QProgram uses ``qp.qblox.measure_herald()``.
         """
         if not qprograms:
             return []
+        # The herald's wait_sync waits for every synced sequencer, including those of the other QPrograms
+        if any(qp._trigger_mode == "measure_herald" for qp in qprograms):
+            raise NotImplementedError(
+                "A QProgram with qp.qblox.measure_herald() can't run in parallel: use platform.execute_qprogram()."
+            )
         # Fall back to the platform-level calibration when none is provided.
         if calibrations is None:
             calibrations = self.calibration
