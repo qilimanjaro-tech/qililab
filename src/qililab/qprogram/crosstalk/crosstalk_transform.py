@@ -959,7 +959,7 @@ class _QbloxCrosstalkCompensation:
                         term
                         for term in terms
                         if (cls, origin := self.bus_variable_origin[term]) not in replaced
-                        and self.variable_buses.get((cls, origin), {""}) > resets[cls]
+                        and self.variable_buses.get((cls, origin), {""}) - resets[cls]
                     ]
                     for (cls, bus), terms in current.items()
                 }
