@@ -7,7 +7,7 @@ Each case compares the compensated program with ``flux_to_bias`` of the original
 import numpy as np
 import pytest
 from qprogram.blocks import Parallel
-from qprogram.operations import Play
+from qprogram.operations import Play, SetGain
 from qprogram.waveforms import Square
 
 from qililab.qprogram import QProgram
@@ -374,6 +374,160 @@ def test_plays_on_both_sides_of_a_loop_are_compensated_apart(play_inside_the_loo
     assert first_plays == pytest.approx(dict(zip(BUSES, inverse @ [0.1, 0])))
     assert second_plays == pytest.approx(dict(zip(BUSES, inverse @ [0, 0.2])))
     QbloxCompiler().compile(compensated)
+
+
+def compensated_play_amplitudes(qp: QProgram) -> dict[str, float]:
+    return {node.bus: node.waveform.amplitude for node in qp.body.walk() if isinstance(node, Play)}
+
+
+def test_play_is_compensated_without_the_flux_offsets():
+    """Offset + pulse is flux_to_bias of the total flux: the flux offsets are subtracted once, by the offset."""
+    crosstalk = make_crosstalk([[1, 0.2], [0.1, 1]], {"flux1": 0.05, "flux2": -0.03})
+    qp = QProgram()
+    qp.set_offset("flux1", 0.02)
+    qp.play("flux1", Square(0.1, 40))
+    qp.wait("flux1", 100)
+
+    compensated = qp.with_crosstalk_qblox(crosstalk)
+    offsets = simulate(compensated, BUSES)[0]["offset"]
+    amplitudes = compensated_play_amplitudes(compensated)
+    during_play = {bus: offsets[bus] + amplitudes[bus] for bus in BUSES}
+
+    assert during_play == pytest.approx(crosstalk.flux_to_bias({"flux1": 0.12, "flux2": 0.0}))
+    QbloxCompiler().compile(compensated)
+
+
+@pytest.mark.parametrize("matrix", [COUPLED, np.eye(2)], ids=["coupled", "identity"])
+def test_gain_times_play_amplitude_is_compensated_together(matrix):
+    crosstalk = make_crosstalk(matrix)
+    qp = QProgram()
+    qp.set_gain("flux1", 0.5)
+    qp.play("flux1", Square(0.2, 100))
+    qp.wait("flux1", 100)
+
+    compensated = qp.with_crosstalk_qblox(crosstalk)
+    gains = simulate(compensated, BUSES)[0]["gain"]
+    amplitudes = compensated_play_amplitudes(compensated)
+    products = {bus: gains[bus] * amplitudes[bus] for bus in BUSES}
+
+    assert all(np.isfinite(amplitude) for amplitude in amplitudes.values())
+    assert products == pytest.approx(dict(zip(BUSES, np.linalg.inv(matrix) @ [0.1, 0.0])))
+    QbloxCompiler().compile(compensated)
+
+
+def test_play_on_a_bus_whose_compensated_gain_is_zero_runs_with_gain_one():
+    """Gains (0.4, 0.2) compensate to (0.4, 0) with the coupled matrix, but a pulse on flux2 needs flux2 to play: flux2
+    plays with gain 1 and its compensated gain is set back after the play."""
+    crosstalk = make_crosstalk(COUPLED)
+    qp = QProgram()
+    qp.set_gain("flux1", 0.4)
+    qp.set_gain("flux2", 0.2)
+    qp.play("flux2", Square(0.1, 100))
+    qp.wait("flux1", 100)
+
+    compensated = qp.with_crosstalk_qblox(crosstalk)
+    flux2_operations = [
+        (type(node).__name__, node.gain if isinstance(node, SetGain) else node.waveform.amplitude)
+        for node in compensated.body.walk()
+        if isinstance(node, (SetGain, Play)) and node.bus == "flux2"
+    ]
+    target = np.linalg.inv(COUPLED) @ [0.0, 0.02]
+    assert [name for name, _ in flux2_operations] == ["SetGain", "SetGain", "Play", "SetGain"]
+    assert flux2_operations[1][1] == 1.0
+    assert flux2_operations[2][1] == pytest.approx(target[1])
+    assert flux2_operations[3][1] == pytest.approx(0.0, abs=1e-12)
+
+    flux1_gain = crosstalk.flux_to_bias({"flux1": 0.4, "flux2": 0.2})["flux1"]
+    assert flux1_gain * compensated_play_amplitudes(compensated)["flux1"] == pytest.approx(target[0])
+    assert simulate(compensated, BUSES)[0]["gain"]["flux2"] == pytest.approx(0.0, abs=1e-12)
+    QbloxCompiler().compile(compensated)
+
+
+def test_play_with_a_swept_gain_keeps_its_amplitude():
+    """Sweeping the gain of the only bus that plays scales the compensated pulse: one envelope fits every point."""
+    qp = QProgram()
+    x = qp.variable("x")
+    with qp.sweep(x).from_linspace(0.1, 0.5, 3):
+        qp.set_gain("flux1", x)
+        qp.play("flux1", Square(0.2, 100))
+        qp.wait("flux1", 100)
+
+    compensated = qp.with_crosstalk_qblox(make_crosstalk(COUPLED))
+    amplitudes = compensated_play_amplitudes(compensated)
+    for gains, gain in zip((snapshot["gain"] for snapshot in simulate(compensated, BUSES)), (0.1, 0.3, 0.5)):
+        products = {bus: gains[bus] * amplitudes[bus] for bus in BUSES}
+        assert products == pytest.approx(dict(zip(BUSES, np.linalg.inv(COUPLED) @ [0.2 * gain, 0.0])))
+    QbloxCompiler().compile(compensated)
+
+
+def test_play_with_a_gain_swept_on_another_bus_is_normalised():
+    """flux2's gain changes the compensated gains but not what flux1 plays, so no single pulse fits every point:
+    the compensated gains carry the flux and each pulse is normalised to 1, without NaN."""
+    qp = QProgram()
+    x = qp.variable("x")
+    qp.set_gain("flux1", 0.5)
+    with qp.sweep(x).from_linspace(0.1, 0.5, 3):
+        qp.set_gain("flux2", x)
+        qp.play("flux1", Square(0.2, 100))
+        qp.wait("flux1", 100)
+
+    compensated = qp.with_crosstalk_qblox(make_crosstalk(COUPLED))
+    assert compensated_play_amplitudes(compensated) == pytest.approx({"flux1": 1.0, "flux2": 1.0})
+    QbloxCompiler().compile(compensated)
+
+
+def play_then_gain_in_a_loop(gain_before_the_loop: float | None, gain_before_the_play: bool):
+    qp = QProgram()
+    x = qp.variable("x")
+    if gain_before_the_loop is not None:
+        qp.set_gain("flux1", gain_before_the_loop)
+    with qp.sweep(x).from_linspace(0, 0.1, 3):
+        if gain_before_the_play:
+            qp.set_gain("flux1", 0.5)
+        qp.play("flux1", Square(0.2, 100))
+        qp.wait("flux1", 100)
+        qp.set_offset("flux1", x)
+        qp.set_gain("flux1", 0.5)
+        qp.wait("flux1", 100)
+    return qp
+
+
+@pytest.mark.parametrize(
+    "gain_before_the_loop, gain_before_the_play",
+    [(None, False), (0.3, False), (0.5, False), (None, True)],
+    ids=["no-gain-before-loop", "other-gain-before-loop", "same-gain-before-loop", "gain-set-first"],
+)
+def test_play_before_its_loop_sets_the_gain(gain_before_the_loop, gain_before_the_play):
+    """From the second iteration on, the play runs with the gain the previous iteration set: gain × amplitude is
+    M⁻¹ (0.5 · 0.2, 0). With a gain set before the loop, the first iteration is exact too."""
+    crosstalk = make_crosstalk(COUPLED)
+    qp = play_then_gain_in_a_loop(gain_before_the_loop, gain_before_the_play)
+    compensated = qp.with_crosstalk_qblox(crosstalk)
+    amplitudes = compensated_play_amplitudes(compensated)
+    inverse = np.linalg.inv(COUPLED)
+
+    loop_gains = crosstalk.flux_to_bias({"flux1": 0.5, "flux2": 0.0})
+    assert {bus: loop_gains[bus] * amplitudes[bus] for bus in BUSES} == pytest.approx(
+        dict(zip(BUSES, inverse @ [0.1, 0.0]))
+    )
+    if gain_before_the_loop is not None:
+        first_gains = crosstalk.flux_to_bias({"flux1": gain_before_the_loop, "flux2": 0.0})
+        assert {bus: first_gains[bus] * amplitudes[bus] for bus in BUSES} == pytest.approx(
+            dict(zip(BUSES, inverse @ [gain_before_the_loop * 0.2, 0.0]))
+        )
+    QbloxCompiler().compile(compensated)
+
+
+def test_play_before_its_loop_sweeps_the_gain_raises():
+    qp = QProgram()
+    x = qp.variable("x")
+    with qp.sweep(x).from_linspace(0.1, 0.5, 3):
+        qp.play("flux1", Square(0.2, 100))
+        qp.wait("flux1", 100)
+        qp.set_gain("flux1", x)
+        qp.wait("flux1", 100)
+    with pytest.raises(NotImplementedError, match="play before its loop sweeps the gain of flux1"):
+        qp.with_crosstalk_qblox(make_crosstalk(COUPLED))
 
 
 def test_constant_folded_into_a_shifted_loop_compiles_with_the_same_iteration_count():
