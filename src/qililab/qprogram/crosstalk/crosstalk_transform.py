@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from functools import partial
 from typing import TYPE_CHECKING, TypeGuard
 
 import numpy as np
@@ -63,61 +64,39 @@ def _has_named_waveform(element: Operation) -> bool:
     Such an operation is what qililab's ``PlayWithCalibratedWaveform``, ``MeasureWithCalibrated*``,
     ``AcquireWithCalibratedWeights`` and ``MeasureResetCalibrated`` were, and crosstalk compensation leaves it alone as
     it left those.
-
-    Args:
-        element (Operation): The operation.
-
-    Returns:
-        bool: True if one of its waveforms or weights is a name.
     """
     return any(isinstance(getattr(element, attribute, None), str) for attribute in element.WAVEFORM_ATTRS)
 
 
 def _is_qblox_play(element: Block | Operation) -> TypeGuard[Play | QbloxPlay]:
-    """Whether ``element`` is a ``qp.play`` or ``qp.qblox.play`` with a concrete waveform.
-
-    Args:
-        element (Block | Operation): The node.
-
-    Returns:
-        bool: True for a Qblox play the compensation can read.
-    """
+    """Whether ``element`` is a ``qp.play`` or ``qp.qblox.play`` with a concrete waveform."""
     return isinstance(element, _QBLOX_PLAYS) and not _has_named_waveform(element)
 
 
 def _is_linear_sweep(block: object) -> bool:
-    """Whether ``block`` is a sweep over a ``Linspace``, the loop ``qp.for_loop`` and ``from_linspace`` build.
-
-    Args:
-        block (object): The node.
-
-    Returns:
-        bool: True for a ``Sweep`` whose source is a ``Linspace``.
-    """
+    """Whether ``block`` is a sweep over a ``Linspace``, the loop ``qp.for_loop`` and ``from_linspace`` build."""
     return isinstance(block, Sweep) and isinstance(block.source, Linspace)
 
 
+def _sweeps(block: Block) -> list[Sweep]:
+    """The sweeps a block runs: those of a ``Parallel``, or the block itself if it is one."""
+    return [loop for loop in getattr(block, "loops", [block]) if isinstance(loop, Sweep)]
+
+
+def _is_linear_loop(block: object) -> bool:
+    """Whether ``block`` is a linear sweep, or a ``Parallel`` of them."""
+    return _is_linear_sweep(block) or (
+        isinstance(block, Parallel) and all(_is_linear_sweep(loop) for loop in block.loops)
+    )
+
+
 def _flux_value(operation: SetOffset | SetGain) -> float | Expression:
-    """The value carried by a ``SetOffset`` (path 0) or a ``SetGain``.
-
-    Args:
-        operation (SetOffset | SetGain): The operation.
-
-    Returns:
-        float | Expression: Its offset or gain.
-    """
+    """The value carried by a ``SetOffset`` (path 0) or a ``SetGain``."""
     return operation.offset_path0 if isinstance(operation, SetOffset) else operation.gain
 
 
 def _element_variable(element: QbloxFluxOperation) -> Variable | None:
-    """The variable set by a ``SetGain`` or a ``SetOffset``, if it sets one.
-
-    Args:
-        element (QbloxFluxOperation): The operation.
-
-    Returns:
-        Variable | None: The variable, or None for a play or a fixed value.
-    """
+    """The variable set by a ``SetGain`` or a ``SetOffset``, if it sets one."""
     if isinstance(element, SetGain) and isinstance(element.gain, Variable):
         return element.gain
     if isinstance(element, SetOffset) and isinstance(element.offset_path0, Variable):
@@ -126,14 +105,7 @@ def _element_variable(element: QbloxFluxOperation) -> Variable | None:
 
 
 def _ends_in_if_trigger(element: Block | Operation) -> bool:
-    """Whether ``element`` is a ``qp.if_trigger()`` block, or a block whose own last element does (recursively).
-
-    Args:
-        element (Block | Operation): The node.
-
-    Returns:
-        bool: True if the node ends in an ``IfTrigger``.
-    """
+    """Whether ``element`` is a ``qp.if_trigger()`` block, or a block whose own last element does (recursively)."""
     if isinstance(element, IfTrigger):
         return True
     if isinstance(element, Block) and element.elements:
@@ -151,10 +123,6 @@ class _QbloxCrosstalkCompensation:
 
     With a ``NonLinearCrosstalkMatrix``, the loops sweeping a flux are unrolled instead, and each point gets its own
     offsets and waveforms.
-
-    Args:
-        program (QProgram): The QProgram to rewrite. It is modified.
-        crosstalk (CrosstalkMatrix): The crosstalk matrix.
     """
 
     def __init__(self, program: QProgram, crosstalk: CrosstalkMatrix) -> None:
@@ -163,8 +131,8 @@ class _QbloxCrosstalkCompensation:
         self.bus_variable_map: dict[tuple[Variable | float | None, str], Variable] = {}
         self.block_variables: dict[Variable | float | None, list[Variable]] = {}
         self.parallel_loops: dict[Variable, list[Sweep]] = {}
-        self.active_loops: list[Sweep | Parallel] = []
-        self.loop_depths: list[int] = []
+        # Enclosing loops, each with its depth.
+        self.active_loops: list[tuple[Sweep | Parallel, int]] = []
         self.bus_loop_depth: dict[str, int] = {}
         self.constant_bus_variables: set[Variable] = set()
         # Compensated SetOffset/SetGain (by id) -> (own loop terms, constant bias, buses the user set in its group).
@@ -221,41 +189,21 @@ class _QbloxCrosstalkCompensation:
             self.attach_extra_loops(self.program.body)
 
     def new_variable(self, name: str) -> Variable:
-        """Create a variable with an id derived from ``name`` that no other variable of the program uses.
-
-        Args:
-            name (str): The name to derive the id from.
-
-        Returns:
-            Variable: The new variable. It is not declared on the program yet.
-        """
+        """Create a variable with an id derived from ``name`` that no other variable of the program uses."""
         variable_id = unique_variable_id(name, self.taken_ids)
         self.taken_ids.add(variable_id)
         return Variable(variable_id)
 
     def declare(self, variable: Variable) -> None:
-        """Declare ``variable`` on the program, if it is not declared yet.
-
-        Args:
-            variable (Variable): The variable.
-        """
+        """Declare ``variable`` on the program, if it is not declared yet."""
         if variable not in self.program.variables:
             self.program.variable(variable.id)
 
     def traverse(self, block: Block, flux_vector: dict[str, FluxVector] | None = None) -> None:
-        """Traverse all the elements of ``block``, rewriting loops and the ``play``, ``set_offset`` and ``set_gain``.
-
-        Args:
-            block (Block): The block.
-            flux_vector (dict[str, FluxVector] | None, optional): The flux vectors of the enclosing block, per
-                operation class. Defaults to None.
-
-        Raises:
-            TypeError: If the program uses ``qp.qblox.measure_reset()``.
-        """
+        """Traverse all the elements of ``block``, rewriting loops and the ``play``, ``set_offset`` and ``set_gain``."""
         crosstalk_elements = CrosstalkElements(self.crosstalk)
         crosstalk_elements.flux_vector = flux_vector if flux_vector is not None else {}
-        loop_idx = self.loop_depths[-1] + 1 if self.loop_depths else 0
+        loop_idx = self.active_loops[-1][1] + 1 if self.active_loops else 0
         non_lin_flux_vector = self.non_lin_flux_vector
 
         non_lin_play_dict: dict[str, Waveform] = {}
@@ -288,23 +236,15 @@ class _QbloxCrosstalkCompensation:
                         if isinstance(value, Variable) and value.id not in non_lin_flux_vector.variables:
                             new_loop = next(
                                 loop
-                                for loop in self.active_loops
-                                if (_is_linear_sweep(loop) and loop.variable == value)  # type: ignore[union-attr]
-                                or (
-                                    isinstance(loop, Parallel)
-                                    and any(for_loop.variable == value for for_loop in loop.loops)
-                                )
+                                for loop, _ in self.active_loops
+                                if _is_linear_loop(loop) and any(sweep.variable == value for sweep in _sweeps(loop))
                             )
                             non_lin_flux_vector.set_loop(new_loop)
-                            self.active_loops = [loop for loop in self.active_loops if loop is not new_loop]
+                            self.active_loops = [entry for entry in self.active_loops if entry[0] is not new_loop]
                         non_lin_flux_vector.set_element(element)
                     else:
                         if element.bus in non_lin_play_dict:
-                            self.non_lin_play_waveforms.append(
-                                non_lin_flux_vector.get_corrected_play(non_lin_play_dict)
-                            )
-                            self.non_lin_offsets.append(non_lin_flux_vector.get_corrected_offsets())
-                            non_lin_play_dict = {}
+                            non_lin_play_dict = self.flush_non_linear_plays(non_lin_play_dict)
                         non_lin_offset_list.append(element.bus)
                         non_lin_play_dict[element.bus] = (
                             element.waveform if isinstance(element.waveform, Waveform) else element.waveform.get_I()  # type: ignore[union-attr]
@@ -336,23 +276,13 @@ class _QbloxCrosstalkCompensation:
 
             if isinstance(element, Block):
                 variable_list = None
-                if _is_linear_sweep(element):
-                    variable_list = [element.variable]  # type: ignore[attr-defined]
-                    self.active_loops.append(element)  # type: ignore[arg-type]
-                    self.loop_depths.append(loop_idx)
-                if isinstance(element, Parallel) and all(_is_linear_sweep(loop) for loop in element.loops):
-                    variable_list = [loop.variable for loop in element.loops]
-                    if non_lin_flux_vector is not None:
-                        self.active_loops.append(element)
-                        self.loop_depths.append(loop_idx)
-                    else:
-                        for loop in element.loops:
-                            self.active_loops.append(loop)
-                            self.loop_depths.append(loop_idx)
-                if non_lin_flux_vector is not None and non_lin_play_dict:
-                    self.non_lin_play_waveforms.append(non_lin_flux_vector.get_corrected_play(non_lin_play_dict))
-                    self.non_lin_offsets.append(non_lin_flux_vector.get_corrected_offsets())
-                    non_lin_play_dict = {}
+                if _is_linear_loop(element):
+                    variable_list = [loop.variable for loop in _sweeps(element)]
+                    # The non-linear compensation unrolls a Parallel as a whole.
+                    entries = [element] if non_lin_flux_vector is not None else _sweeps(element)
+                    self.active_loops += [(loop, loop_idx) for loop in entries]  # type: ignore[misc]
+                if non_lin_flux_vector is not None:
+                    non_lin_play_dict = self.flush_non_linear_plays(non_lin_play_dict)
                 body_exit = self.exit_fluxes(element, {}) if non_lin_flux_vector is None else None
                 if body_exit is not None:
                     for key in (str(SetOffset), str(SetGain)):
@@ -361,14 +291,10 @@ class _QbloxCrosstalkCompensation:
                 entry = deepcopy(crosstalk_elements.flux_vector)
                 # A rotated head runs at the end of the body where the block's own loops are still at the current point.
                 if body_exit is not None and element.REPEATS:
-                    for operation_class, values in self.exit_fluxes(
-                        element, {}, id(element) not in self.rotated_blocks
-                    ).items():
-                        # From the second iteration on, the body runs with the gains the previous one left.
-                        self.gain_set |= operation_class is SetGain and bool(values)
-                        for bus, value in values.items():
-                            key = str(operation_class)
-                            entry[key] = self.handle_flux_vector(entry[key], operation_class(bus, value))
+                    loop_exit = self.exit_fluxes(element, {}, id(element) not in self.rotated_blocks)
+                    # From the second iteration on, the body runs with the gains the previous one left.
+                    self.gain_set |= bool(loop_exit[SetGain])
+                    self.apply_fluxes(entry, loop_exit)
                 self.traverse(element, entry)
 
                 if variable_list is not None and any(variable in self.parallel_loops for variable in variable_list):
@@ -395,46 +321,41 @@ class _QbloxCrosstalkCompensation:
                         for loop in loop_list:
                             self.loop_origins[loop.variable.id] = element  # type: ignore[assignment]
                     self.active_loops = self.active_loops[:-1]
-                    self.loop_depths = self.loop_depths[:-1]
-                for operation_class, values in (body_exit or {}).items():
-                    for bus, value in values.items():
-                        key = str(operation_class)
-                        crosstalk_elements.flux_vector[key] = self.handle_flux_vector(
-                            crosstalk_elements.flux_vector[key], operation_class(bus, value)
-                        )
+                self.apply_fluxes(crosstalk_elements.flux_vector, body_exit or {})
 
         if non_lin_flux_vector is None:
             self.handle_crosstalk_element(block=block, crosstalk_elements=crosstalk_elements)
-        else:
-            if non_lin_play_dict:
-                self.non_lin_play_waveforms.append(non_lin_flux_vector.get_corrected_play(non_lin_play_dict))
-                self.non_lin_offsets.append(non_lin_flux_vector.get_corrected_offsets())
-                non_lin_play_dict = {}
-                non_lin_offset_list = []
+            return
+        if non_lin_play_dict:
+            self.flush_non_linear_plays(non_lin_play_dict)
+        elif non_lin_offset_list:
+            self.non_lin_offsets.append(non_lin_flux_vector.get_corrected_offsets())
+        if _is_linear_loop(block) and non_lin_flux_vector.has_loop(block):  # type: ignore[arg-type]
+            non_lin_flux_vector.exit_loop(block)  # type: ignore[arg-type]
 
-            if non_lin_offset_list:
-                self.non_lin_offsets.append(non_lin_flux_vector.get_corrected_offsets())
-                non_lin_offset_list = []
+    def loop_of(self, variable: Variable) -> tuple[Sweep, int] | None:
+        """The innermost enclosing loop sweeping ``variable``, with its depth."""
+        loops = ((loop, depth) for loop, depth in reversed(self.active_loops) if isinstance(loop, Sweep))
+        return next(((loop, depth) for loop, depth in loops if loop.variable == variable), None)
 
-            if (
-                _is_linear_sweep(block)
-                or (isinstance(block, Parallel) and all(_is_linear_sweep(loop) for loop in block.loops))
-            ) and non_lin_flux_vector.has_loop(block):  # type: ignore[arg-type]
-                non_lin_flux_vector.exit_loop(block)  # type: ignore[arg-type]
+    def flush_non_linear_plays(self, plays: dict[str, Waveform]) -> dict[str, Waveform]:
+        """Store the non-linear compensation of a group of plays, if any, and return an empty group."""
+        if plays:
+            self.non_lin_play_waveforms.append(self.non_lin_flux_vector.get_corrected_play(plays))  # type: ignore[union-attr]
+            self.non_lin_offsets.append(self.non_lin_flux_vector.get_corrected_offsets())  # type: ignore[union-attr]
+        return {}
+
+    def apply_fluxes(
+        self, flux_vectors: dict[str, FluxVector], fluxes: dict[type, dict[str, float | Expression]]
+    ) -> None:
+        """Set ``fluxes``, per operation class and bus, in the flux vectors of a group."""
+        for operation_class, values in fluxes.items():
+            key = str(operation_class)
+            for bus, value in values.items():
+                flux_vectors[key] = self.handle_flux_vector(flux_vectors[key], operation_class(bus, value))
 
     def handle_flux_vector(self, flux_vector: FluxVector, element: QbloxFluxOperation) -> FluxVector:
-        """Set the flux of the element's bus in the flux vector, from its parameters, variables and loops.
-
-        Args:
-            flux_vector (FluxVector): The flux vector of the element's group.
-            element (QbloxFluxOperation): The element.
-
-        Returns:
-            FluxVector: The flux vector.
-
-        Raises:
-            NotImplementedError: If the element plays an I/Q waveform.
-        """
+        """Set the flux of the element's bus in the flux vector, from its parameters, variables and loops."""
         envelope: float | Expression | np.ndarray
         if isinstance(element, SetOffset):
             envelope = element.offset_path0
@@ -449,20 +370,13 @@ class _QbloxCrosstalkCompensation:
             )
 
         if isinstance(envelope, Variable):
-            variable_loop = next(
-                (loop for loop in self.active_loops[::-1] if loop.variable == envelope),  # type: ignore[union-attr]
-                None,
-            )
-            if variable_loop is not None:
-                depth = next((d for loop, d in zip(self.active_loops, self.loop_depths) if loop is variable_loop), None)
-                if depth is not None:
-                    self.bus_loop_depth[element.bus] = depth
-                self.variable_buses.setdefault((type(element), envelope), set()).add(element.bus)
-                envelope = np.asarray(variable_loop.source.values(), dtype=float)  # type: ignore[union-attr]
-            else:
+            if (loop_entry := self.loop_of(envelope)) is None:
                 raise NotImplementedError(
                     f"Crosstalk compensation needs flux variables swept by an enclosing from_linspace loop: {envelope.id!r}."
                 )
+            variable_loop, self.bus_loop_depth[element.bus] = loop_entry
+            self.variable_buses.setdefault((type(element), envelope), set()).add(element.bus)
+            envelope = np.asarray(variable_loop.source.values(), dtype=float)
         envelope_is_array = isinstance(envelope, np.ndarray) and envelope.ndim > 0
         # The bus being set is replaced, so its previous value doesn't count.
         existing_arrays = [
@@ -492,7 +406,7 @@ class _QbloxCrosstalkCompensation:
     ) -> dict[type, dict[str, float | Expression]]:
         """Last flux of each crosstalk bus inside `block`, with its loop variables at their final value (with
         `own_loops` False, only those of the blocks inside it)."""
-        loops = [loop for loop in getattr(block, "loops", [block]) if isinstance(loop, Sweep) and own_loops]
+        loops = _sweeps(block) if own_loops else []
         finals = {**finals, **{loop.variable: float(loop.source.values()[-1]) for loop in loops}}
         last: dict[type, dict[str, float | Expression]] = {SetOffset: {}, SetGain: {}}
         for element in block.elements:
@@ -550,8 +464,7 @@ class _QbloxCrosstalkCompensation:
                         f"Qblox can't handle non-linear loops with linear crosstalk: rewrite the QProgram so the loop sets {bus} before it reads it."
                     )
                 if rotated:
-                    loops = [loop for loop in getattr(element, "loops", [element]) if isinstance(loop, Sweep)]
-                    starts: dict = {loop.variable: float(loop.source.values()[0]) for loop in loops}
+                    starts: dict = {loop.variable: float(loop.source.values()[0]) for loop in _sweeps(element)}
                     prologue = [type(op)(op.bus, starts.get(value := _flux_value(op), value)) for op in head]
                     epilogue = [cls(bus, value) for cls, values in body_exit.items() for bus, value in values.items()]
                     block.elements[index : index + 1] = [*prologue, element, *epilogue]
@@ -566,10 +479,8 @@ class _QbloxCrosstalkCompensation:
     ) -> None:
         """Record, for each crosstalk play that runs before ``elements`` set the gains of ``stale``, the gains of its
         first iteration: from the second one on it plays with the gains the loop leaves.
-        Every bus's gain counts, since the play is compensated on every bus.
-
-        Raises:
-            NotImplementedError: If such a gain is swept: the play would follow it one point behind.
+        Every bus's gain counts, since the play is compensated on every bus. A swept gain raises: the play would follow
+        it one point behind.
         """
         for element in elements:
             if self.sets_flux(element) and isinstance(element, SetGain):
@@ -607,24 +518,15 @@ class _QbloxCrosstalkCompensation:
 
         Replaces each element of a group by the compensated operation on its bus, and adds the compensated operations
         on the buses the group doesn't set.
-
-        Args:
-            block (Block): The block.
-            crosstalk_elements (CrosstalkElements): The groups of elements found in the block.
-
-        Returns:
-            Block: The block.
         """
-        elements: dict[int, QbloxFluxOperation] = {}
+        elements: dict[int, QbloxFluxOperation] = {
+            element_idx: block.elements.pop(element_idx - ii)  # type: ignore[misc]
+            for ii, element_idx in enumerate(crosstalk_elements.element_list)
+        }
+        self.handle_crosstalk_loop(elements, crosstalk_elements)
+
         additional_elements = 0
-
-        self.handle_crosstalk_loop(block.elements, crosstalk_elements)
-
-        for ii, element_idx in enumerate(crosstalk_elements.element_list.keys()):
-            elements[element_idx] = block.elements.pop(element_idx - ii)  # type: ignore[assignment]
-
-        for element_idx in crosstalk_elements.element_list.keys():
-            flux_vector, element_group = crosstalk_elements.element_list[element_idx]
+        for element_idx, (flux_vector, element_group) in crosstalk_elements.element_list.items():
             element = elements[element_idx]
             element_group_bus = [elements[group_id].bus for group_id in element_group]
 
@@ -648,20 +550,8 @@ class _QbloxCrosstalkCompensation:
         element_group_bus: list[str],
         elements: dict[int, QbloxFluxOperation],
     ) -> list[QbloxFluxOperation]:
-        """Build the compensated ``SetOffset``, ``SetGain`` or play of ``element`` on ``bus``.
-
-        Args:
-            element (QbloxFluxOperation): The element.
-            bus (str): The bus to build the operation for.
-            flux_vector (FluxVector): The flux vector of the element's group.
-            element_group (list[int]): The indices of the elements of the group.
-            element_group_bus (list[str]): The buses of the elements of the group.
-            elements (dict[int, QbloxFluxOperation]): The elements of the block, by index.
-
-        Returns:
-            list[QbloxFluxOperation]: The compensated operation. A play on a bus whose gain is compensated to 0 runs
-            with gain 1, set before it and restored after it.
-        """
+        """Build the compensated ``SetOffset``, ``SetGain`` or play of ``element`` on ``bus``. A play on a bus whose gain
+        is compensated to 0 runs with gain 1, set before it and restored after it."""
         bias_vector = flux_vector.bias_vector[bus]
         variable_list: list[Variable] = []
         if all(isinstance(elements[element], (SetOffset, SetGain)) for element in element_group):
@@ -695,15 +585,7 @@ class _QbloxCrosstalkCompensation:
         A gain only scales plays, so a bus that needs a pulse while its gain is compensated to 0 plays with gain 1.
         When a swept gain would need a different envelope at different points of its sweep, the compensated gain
         carries the flux and each envelope is normalised to 1, dropping the play amplitude.
-
-        Args:
-            flux_vector (FluxVector): The flux vector of the group, with the user's envelopes.
-            element_group (list[int]): The indices of the plays of the group.
-            elements (dict[int, QbloxFluxOperation]): The elements of the block, by index.
-
-        Returns:
-            tuple[dict[str, np.ndarray], dict[str, float]]: The compensated envelope, per bus, and the compensated
-            gain to restore after the play on each bus that plays with gain 1.
+        Returns the envelope of each bus and the gain to restore after the play on each bus that plays with gain 1.
         """
         buses = list(self.crosstalk.matrix.keys())
         pulses = {bus: np.atleast_1d(np.asarray(flux_vector.flux_vector.get(bus, 0.0), dtype=float)) for bus in buses}
@@ -753,14 +635,7 @@ class _QbloxCrosstalkCompensation:
         }
 
     def pulse_to_bias(self, pulses: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-        """Compensate pulses with the crosstalk matrix alone, without the flux offsets.
-
-        Args:
-            pulses (dict[str, np.ndarray]): The pulse of each bus. Arrays of the same shape, or scalars.
-
-        Returns:
-            dict[str, np.ndarray]: ``M⁻¹`` applied to the pulses, per bus.
-        """
+        """Compensate pulses with the crosstalk matrix alone, without the flux offsets."""
         buses = list(self.crosstalk.matrix.keys())
         shape = np.broadcast_shapes(*(np.shape(pulse) for pulse in pulses.values()))
         flat = {bus: np.broadcast_to(pulses[bus], shape).ravel() for bus in buses}
@@ -780,42 +655,20 @@ class _QbloxCrosstalkCompensation:
         """Build the compensated ``SetOffset`` or ``SetGain`` on ``bus``, and return it with its loop terms.
 
         The operation only holds the loop terms. Its constant part is added by `assemble_flux_operations`.
-
-        Args:
-            element (SetOffset | SetGain): The element.
-            bus (str): The bus to build the operation for.
-            bias_vector (float | list[float] | np.ndarray): The compensated bias of ``bus``.
-            element_group (list[int]): The indices of the elements of the group.
-            variable_list (list[Variable]): The variables of the group swept by loops at different depths.
-            elements (dict[int, SetOffset | SetGain]): The elements of the block, by index.
-
-        Returns:
-            tuple[SetOffset | SetGain, list[Variable]]: The operation and its loop terms.
         """
         terms: list[Variable] = []
-        has_variable = any(isinstance(_flux_value(elements[i]), Variable) for i in element_group)
-        if isinstance(bias_vector, np.ndarray) and has_variable:
-            value = _flux_value(element)
-            variable = (
-                value
-                if isinstance(value, Variable)
-                else next(
-                    (
-                        _flux_value(elements[element_id])
-                        for element_id in element_group
-                        if isinstance(_flux_value(elements[element_id]), Variable)
-                    ),
-                    None,
-                )
-            )
-            bus_variable = self.bus_variable_map[variable, bus]  # type: ignore[index]
+        group_variables = [variable for i in element_group if (variable := _element_variable(elements[i])) is not None]
+        if isinstance(bias_vector, np.ndarray) and group_variables:
+            own_variable = _element_variable(element)
+            variable = own_variable if own_variable is not None else group_variables[0]
+            bus_variable = self.bus_variable_map[variable, bus]
             if bus_variable not in self.constant_bus_variables:
                 terms.append(bus_variable)
-                self.block_variables[variable].append(bus_variable)  # type: ignore[index]
+                self.block_variables[variable].append(bus_variable)
 
             if len(variable_list) > 1 and variable in variable_list:
                 for var in variable_list:
-                    if isinstance(variable, Variable) and var.id != variable.id:
+                    if var.id != variable.id:
                         cross_variable = self.bus_variable_map[var, bus]
                         if cross_variable in self.constant_bus_variables:
                             # This loop doesn't change the bias on this bus: no term and no loop.
@@ -825,7 +678,7 @@ class _QbloxCrosstalkCompensation:
                         self.block_variables[var].append(cross_variable)
 
         operation = type(element)(bus, terms[0] if terms else 0.0)
-        if not has_variable:
+        if not group_variables:
             self.constant_groups.add(id(operation))
         return operation, terms
 
@@ -833,12 +686,6 @@ class _QbloxCrosstalkCompensation:
         """The bias with every swept bus at 0: the part of the bias that doesn't change with any loop.
 
         That is ``M⁻¹ · (fixed flux - flux_offsets)``.
-
-        Args:
-            flux_vector (FluxVector): The flux vector.
-
-        Returns:
-            dict[str, float]: The constant bias, per bus.
         """
         fixed = {
             bus: 0.0 if isinstance(flux, np.ndarray) and flux.ndim > 0 else flux
@@ -855,20 +702,8 @@ class _QbloxCrosstalkCompensation:
     ) -> QbloxPlayOperation:
         """Build the compensated play on ``bus``.
 
-        Square and FlatTop pulses stay of their type, any other pulse becomes an ``Arbitrary`` one.
-
-        Args:
-            bus (str): The bus to build the play for.
-            bias_vector (float | list[float] | np.ndarray): The compensated envelope of ``bus``.
-            element_group (list[int]): The indices of the plays of the group.
-            elements (dict[int, QbloxFluxOperation]): The elements of the block, by index.
-
-        Returns:
-            QbloxPlayOperation: The play, a ``qp.qblox.play`` if the group's plays have a ``wait_time``.
-
-        Raises:
-            ValueError: If the plays of the group don't have the same ``wait_time``, or if their FlatTop
-                parameters differ.
+        Square and FlatTop pulses stay of their type, any other pulse becomes an ``Arbitrary`` one. It is a
+        ``qp.qblox.play`` if the group's plays have a ``wait_time``.
         """
         play_elements = [elements[element] for element in element_group if _is_qblox_play(elements[element])]
         if len({getattr(play, "wait_time", None) for play in play_elements}) > 1:
@@ -898,23 +733,13 @@ class _QbloxCrosstalkCompensation:
         return QbloxPlay(bus=bus, waveform=waveform, wait_time=wait_time)
 
     def handle_crosstalk_loop(
-        self, elements_block: list[Block | Operation], crosstalk_elements: CrosstalkElements
+        self, elements: dict[int, QbloxFluxOperation], crosstalk_elements: CrosstalkElements
     ) -> None:
         """Build the compensated loops of each variable set in the block, in ``parallel_loops``.
 
         They replace the user's loop of that variable once it has been traversed.
-
-        Args:
-            elements_block (list[Block | Operation]): The elements of the block.
-            crosstalk_elements (CrosstalkElements): The groups of elements found in the block.
         """
-        elements: dict[int, QbloxFluxOperation] = {}
-
-        for element_idx in crosstalk_elements.element_list.keys():
-            elements[element_idx] = elements_block[element_idx]  # type: ignore[assignment]
-
-        for element_idx in crosstalk_elements.element_list.keys():
-            flux_vector, element_group = crosstalk_elements.element_list[element_idx]
+        for element_idx, (flux_vector, element_group) in crosstalk_elements.element_list.items():
             element_group_bus = [elements[group_id].bus for group_id in element_group]
             element = elements[element_idx]
             variable = _element_variable(element)
@@ -954,16 +779,6 @@ class _QbloxCrosstalkCompensation:
         """Decompose the flux vector into one flux vector per loop that sets a variable of the group.
 
         This is for loops executed one inside the other, such as flux vs flux.
-
-        Args:
-            elements (dict[int, QbloxFluxOperation]): The elements of the block, by index.
-            flux_vector (FluxVector): The flux vector of the group.
-            element_group (list[int]): The indices of the elements of the group.
-            element_group_bus (list[str]): The buses of the elements of the group.
-
-        Returns:
-            tuple[dict[str, FluxVector], list[Variable]]: The flux vector of each bus set by a loop variable, and those
-            variables, one per loop depth.
         """
         bus_list = []
         variable_list = []
@@ -971,12 +786,9 @@ class _QbloxCrosstalkCompensation:
         for ii, element_idx in enumerate(element_group):
             element = elements[element_idx]
             variable = _element_variable(element)
-            if variable is not None and variable in [loop.variable for loop in self.active_loops]:  # type: ignore[union-attr]
-                loop_idx = next(
-                    (idx for loop, idx in zip(self.active_loops, self.loop_depths) if loop.variable == variable),  # type: ignore[union-attr]
-                    None,
-                )
-                if loop_idx is not None and loop_idx not in used_loop_indices:
+            if variable is not None and (loop_entry := self.loop_of(variable)) is not None:
+                loop_idx = loop_entry[1]
+                if loop_idx not in used_loop_indices:
                     used_loop_indices.add(loop_idx)
                     bus_list.append(element_group_bus[ii])
                     variable_list.append(variable)
@@ -992,12 +804,6 @@ class _QbloxCrosstalkCompensation:
         """Whether the swept flux buses are swept by loops at different depths.
 
         That is a flux-vs-flux sweep across levels, as opposed to a single lockstep parallel or loop.
-
-        Args:
-            flux_vector (FluxVector): The flux vector.
-
-        Returns:
-            bool: True if the swept buses are swept at more than one depth.
         """
         depths = {
             self.bus_loop_depth.get(bus)
@@ -1008,19 +814,8 @@ class _QbloxCrosstalkCompensation:
         return len(depths) > 1
 
     def make_for_loop(self, variable: Variable, bus: str, bias_vector: Sequence[float]) -> Sweep | None:
-        """Build the compensated loop of ``variable`` on ``bus``, sweeping ``bias_vector``.
-
-        Args:
-            variable (Variable): The user's loop variable.
-            bus (str): The bus.
-            bias_vector (Sequence[float]): The compensated bias of ``bus`` at each point of the loop.
-
-        Returns:
-            Sweep | None: The loop, or None if the loop doesn't change the bias on ``bus``.
-
-        Raises:
-            NotImplementedError: If the loop has a single point.
-        """
+        """Build the compensated loop of ``variable`` on ``bus``, sweeping ``bias_vector``, or None if the loop doesn't
+        change the bias on ``bus``."""
         if len(bias_vector) < 2:
             raise NotImplementedError("Single point loops are not supported.")
         if (variable, bus) not in self.bus_variable_map:
@@ -1050,17 +845,6 @@ class _QbloxCrosstalkCompensation:
         bias. Operations are followed in program order, as the hardware runs them. A loop's terms stop being carried
         once the buses it sweeps are set again, so a later operation replaces an earlier one. Constants are never
         carried: each operation's constant already includes every fixed flux set before it.
-
-        Args:
-            block (Block): The block.
-            carried (dict[tuple[type, str], list[Variable]]): The loop terms active on entering the block, per operation
-                class and bus.
-            ancestors (list[Block]): The blocks enclosing ``block``, outermost first.
-            shifted_loops (dict[tuple[Variable, float], Variable]): The shifted copies of compensated loops created so
-                far, by loop variable and shift.
-
-        Raises:
-            NotImplementedError: If an inner block sets only some of the buses an outer loop sweeps together.
         """
         ancestors = [*ancestors, block]
         current = {key: list(terms) for key, terms in carried.items()}
@@ -1130,8 +914,7 @@ class _QbloxCrosstalkCompensation:
         # The head of a rotated loop moves to the end of the body to set the next iteration: its own loops one step on,
         # the rest as the body leaves them.
         for element, own_terms, constant, sources in rotated:
-            loops = getattr(block, "loops", [block])
-            step = sum(loop.source.step() for loop in loops if getattr(loop, "variable", None) in own_terms)
+            step = sum(loop.source.step() for loop in _sweeps(block) if loop.variable in own_terms)  # type: ignore[attr-defined]
             assign(element, own_terms, constant + step, sources)
         heads = {id(element) for element, *_ in rotated}
         block.elements[:] = [child for child in block.elements if id(child) not in heads] + [op for op, *_ in rotated]
@@ -1147,19 +930,6 @@ class _QbloxCrosstalkCompensation:
 
         The compiler takes a single binary operation, so ``var + var + constant`` is written as ``var + shifted_var``,
         where ``shifted_var`` is a copy of the innermost compensated loop with its range moved by the constant.
-
-        Args:
-            terms (list[Variable]): The loop terms.
-            constant (float): The constant bias.
-            ancestors (list[Block]): The blocks enclosing the operation, outermost first.
-            shifted_loops (dict[tuple[Variable, float], Variable]): The shifted copies of compensated loops created so
-                far, by loop variable and shift.
-
-        Returns:
-            float | Expression: The value.
-
-        Raises:
-            NotImplementedError: If more than two loops sweep the flux at the same time.
         """
         constant = float(constant) if abs(constant) >= 1e-12 else 0.0
         if not terms:
@@ -1175,10 +945,7 @@ class _QbloxCrosstalkCompensation:
 
         # The innermost enclosing loop sweeping one of the terms: a loop of a Parallel, or a Sweep on its own
         parallel, loop = next(
-            (block, loop)
-            for block in reversed(ancestors)
-            for loop in (block.loops if isinstance(block, Parallel) else [block])
-            if isinstance(loop, Sweep) and loop.variable in terms
+            (block, loop) for block in reversed(ancestors) for loop in _sweeps(block) if loop.variable in terms
         )
         other = next(term for term in terms if term != loop.variable)
         key = (loop.variable, round(constant, 12))
@@ -1204,11 +971,7 @@ class _QbloxCrosstalkCompensation:
         return other + shifted_loops[key]
 
     def attach_extra_loops(self, block: Block) -> None:
-        """Turn each compensated loop that got shifted copies into a ``Parallel`` running them in lockstep.
-
-        Args:
-            block (Block): The block whose descendants to rewrite.
-        """
+        """Turn each compensated loop that got shifted copies into a ``Parallel`` running them in lockstep."""
         for index, element in enumerate(block.elements):
             if not isinstance(element, Block):
                 continue
@@ -1236,20 +999,6 @@ class _QbloxCrosstalkCompensation:
         - Removes the ``set_gain``, folded into the play envelopes.
         - Makes Square pulses more efficient by keeping the same envelope and changing its gain.
         - Handles offsets and waveforms across all possible combinations of loops.
-
-        Args:
-            elements (list[Block | Operation]): The elements of the block.
-            flux_vector (NonLinearFluxVector): The non-linear flux vector.
-            offsets (list[dict[str, np.ndarray]]): The non-linear offsets, in order of creation.
-            play_waveforms (list[dict[str, np.ndarray]]): The non-linear waveforms, in order of creation.
-            loop_index (tuple[int, ...], optional): Index of the current point of each unrolled loop. Defaults to ().
-            loop_coord (tuple[int, ...], optional): Coordinates of the waveform or offset in the non-linear matrices.
-                Defaults to (0,).
-            state (NonLinearFlagState | None, optional): The cursors over ``offsets`` and ``play_waveforms``. Defaults
-                to a new one.
-
-        Returns:
-            tuple[list[Block | Operation], NonLinearFlagState]: The rewritten elements, and the cursors after them.
         """
         state = state if state is not None else NonLinearFlagState()
         corrected_elements: list[Block | Operation] = []
@@ -1290,35 +1039,18 @@ class _QbloxCrosstalkCompensation:
 
             elif isinstance(element, Block):
                 state.on_block()
+                recurse = partial(self.handle_non_linear, element.elements, flux_vector, offsets, play_waveforms)
                 if flux_vector.has_loop(element):
                     shape = next(iter(offsets[state.offsets_index].values())).shape
-                    offsets_index = state.offsets_index
-                    plays_index = state.plays_index
+                    cursors = (state.offsets_index, state.plays_index)
                     for key in range(shape[-len(loop_index) - 1]):
                         loop_coord = (key, *loop_index[::-1])
-                        corrected_loop, state = self.handle_non_linear(
-                            elements=element.elements,
-                            flux_vector=flux_vector,
-                            offsets=offsets,
-                            play_waveforms=play_waveforms,
-                            loop_index=(*loop_index, key),
-                            loop_coord=loop_coord,
-                            state=NonLinearFlagState(offsets_index=offsets_index, plays_index=plays_index),
-                        )
+                        corrected_loop, state = recurse((*loop_index, key), loop_coord, NonLinearFlagState(*cursors))
                         corrected_elements.extend(corrected_loop)
-                    loop_coord = loop_coord[:-1]
-                    if not loop_coord:
-                        loop_coord = (0,)
+                    loop_coord = loop_coord[:-1] or (0,)
                 else:
-                    corrected_loop, state = self.handle_non_linear(
-                        elements=element.elements,
-                        flux_vector=flux_vector,
-                        offsets=offsets,
-                        play_waveforms=play_waveforms,
-                        loop_index=loop_index,
-                        loop_coord=loop_coord,
-                        state=NonLinearFlagState(offsets_index=state.offsets_index, plays_index=state.plays_index),
-                    )
+                    cursors = (state.offsets_index, state.plays_index)
+                    corrected_loop, state = recurse(loop_index, loop_coord, NonLinearFlagState(*cursors))
                     element_copy = deepcopy(element)
                     element_copy.elements[:] = corrected_loop
                     corrected_elements.append(element_copy)
@@ -1397,12 +1129,7 @@ def apply_crosstalk_qdac(
     """
 
     def traverse(block: Block, flux_vector: FluxVector | None = None) -> None:
-        """Compensate the QDAC flux operations of ``block`` and, first, of its nested blocks.
-
-        Args:
-            block (Block): The block.
-            flux_vector (FluxVector | None, optional): The flux vector so far. Defaults to the parked flux.
-        """
+        """Compensate the QDAC flux operations of ``block`` and, first, of its nested blocks."""
         element_list = []
 
         if flux_vector is None:
@@ -1431,19 +1158,7 @@ def apply_crosstalk_qdac(
         handle_crosstalk_element(block=block, element_list=element_list, flux_vector=flux_vector)
 
     def handle_flux_vector(flux_vector: FluxVector, element: QdacPlay | QdacSetOffset) -> FluxVector:
-        """Set the flux of the element's bus in the flux vector.
-
-        Args:
-            flux_vector (FluxVector): The flux vector.
-            element (QdacPlay | QdacSetOffset): The element.
-
-        Returns:
-            FluxVector: The flux vector.
-
-        Raises:
-            NotImplementedError: If the element plays an IQ waveform: a QDAC channel outputs a single voltage.
-            ValueError: If the element plays an envelope of another size than the ones already in the flux vector.
-        """
+        """Set the flux of the element's bus in the flux vector."""
         envelope: float | Expression | np.ndarray
         if isinstance(element, QdacSetOffset):
             envelope = element.offset
@@ -1465,40 +1180,22 @@ def apply_crosstalk_qdac(
         return flux_vector
 
     def handle_crosstalk_element(block: Block, element_list: list[int], flux_vector: FluxVector) -> None:
-        """Replace the QDAC flux operations of ``block`` by the compensated ones on every bus of the matrix.
-
-        Args:
-            block (Block): The block.
-            element_list (list[int]): The indices of its QDAC flux operations.
-            flux_vector (FluxVector): The flux vector.
-        """
+        """Replace the QDAC flux operations of ``block`` by the compensated ones on every bus of the matrix."""
         flux_vector.update_bias_vector()
         if element_list:
-            elements = []
-            for ii, element_idx in enumerate(element_list):
-                elements.append(block.elements.pop(element_idx - ii))
-
-            play_elements = [element for element in elements if isinstance(element, QdacPlay)]
-            if play_elements:
-                dwell, delay, repetitions, stepped = (
-                    play_elements[0].dwell,
-                    play_elements[0].delay,
-                    play_elements[0].repetitions,
-                    play_elements[0].stepped,
-                )
-
-            for bus in flux_vector.bias_vector.keys():
-                if isinstance(flux_vector.bias_vector[bus], float):
-                    offset = QdacSetOffset(bus, flux_vector.bias_vector[bus])  # type: ignore[arg-type]
-                    block.elements.insert(element_list[0], offset)
-                elif isinstance(flux_vector.bias_vector[bus], (np.ndarray, list)) and play_elements:
+            elements = [block.elements.pop(element_idx - ii) for ii, element_idx in enumerate(element_list)]
+            first_play = next((element for element in elements if isinstance(element, QdacPlay)), None)
+            for bus, bias in flux_vector.bias_vector.items():
+                if isinstance(bias, float):
+                    block.elements.insert(element_list[0], QdacSetOffset(bus, bias))
+                elif isinstance(bias, (np.ndarray, list)) and first_play is not None:
                     play = QdacPlay(
                         bus,
-                        Arbitrary(flux_vector.bias_vector[bus]),  # type: ignore[arg-type]
-                        dwell=dwell,
-                        delay=delay,
-                        repetitions=repetitions,
-                        stepped=stepped,
+                        Arbitrary(bias),  # type: ignore[arg-type]
+                        dwell=first_play.dwell,
+                        delay=first_play.delay,
+                        repetitions=first_play.repetitions,
+                        stepped=first_play.stepped,
                     )
                     block.elements.insert(element_list[0], play)
 
