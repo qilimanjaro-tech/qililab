@@ -185,6 +185,11 @@ class _QbloxCrosstalkCompensation:
         self.rotated_blocks: set[int] = set()
         # Compensated SetOffset/SetGain (by id) whose group sets no variable.
         self.constant_groups: set[int] = set()
+        # Play (by id) -> the user's gain of each bus when it plays, once a gain has been set.
+        self.play_gains: dict[int, dict[str, float | list[float] | np.ndarray]] = {}
+        self.gain_set = False
+        # Play (by id) in a loop that sets gains after it -> the gains of its first iteration (None: never set).
+        self.first_iteration_gains: dict[int, dict[str, float | None]] = {}
 
         self.non_lin_flux_vector: NonLinearFluxVector | None = None
         if isinstance(crosstalk, NonLinearCrosstalkMatrix):
@@ -311,6 +316,10 @@ class _QbloxCrosstalkCompensation:
                         flux_vector=crosstalk_elements.flux_vector[key],
                         element=element,  # type: ignore[arg-type]
                     )
+                    if isinstance(element, SetGain):
+                        self.gain_set = True
+                    elif self.gain_set and (gains := crosstalk_elements.flux_vector.get(str(SetGain))):
+                        self.play_gains[id(element)] = dict(gains.flux_vector)
                     crosstalk_elements.add_element(element, i)  # type: ignore[arg-type]
             # Time passes on a wait, a measurement or a play on a bus outside the matrix: the operations after it
             # are not simultaneous with those before, so they are compensated apart
@@ -355,6 +364,8 @@ class _QbloxCrosstalkCompensation:
                     for operation_class, values in self.exit_fluxes(
                         element, {}, id(element) not in self.rotated_blocks
                     ).items():
+                        # From the second iteration on, the body runs with the gains the previous one left.
+                        self.gain_set |= operation_class is SetGain and bool(values)
                         for bus, value in values.items():
                             key = str(operation_class)
                             entry[key] = self.handle_flux_vector(entry[key], operation_class(bus, value))
@@ -524,6 +535,13 @@ class _QbloxCrosstalkCompensation:
                 }
                 read = {(type(op), bus) for op in head for bus in stale[type(op)]}
                 rotated = repeating and head and self.stale_read(element.elements, deepcopy(stale), read)
+                if repeating:
+                    first_gains = {bus: state[SetGain].get(bus) for bus in stale[SetGain]}
+                    swept = {bus for bus in stale[SetGain] if not np.isscalar(moved[SetGain][bus])}
+                    swept |= {bus for bus, value in first_gains.items() if value is not None and not np.isscalar(value)}
+                    self.record_first_iteration_gains(
+                        element.elements[size if rotated else 0 :], set(stale[SetGain]), first_gains, swept
+                    )
                 # Only a rotated head is exact: any other flux set compensated with a stale bus is wrong.
                 if repeating and (
                     bus := self.stale_read(element.elements[size if rotated else 0 :], stale, set(), True)
@@ -542,6 +560,29 @@ class _QbloxCrosstalkCompensation:
                 for cls, values in body_exit.items():
                     state[cls].update(values)
             index += 1
+
+    def record_first_iteration_gains(
+        self, elements: list, stale: set[str], first_gains: dict[str, float | Expression | None], swept: set[str]
+    ) -> None:
+        """Record, for each crosstalk play that runs before ``elements`` set the gains of ``stale``, the gains of its
+        first iteration: from the second one on it plays with the gains the loop leaves.
+        Every bus's gain counts, since the play is compensated on every bus.
+
+        Raises:
+            NotImplementedError: If such a gain is swept: the play would follow it one point behind.
+        """
+        for element in elements:
+            if self.sets_flux(element) and isinstance(element, SetGain):
+                stale.discard(element.bus)
+            elif isinstance(element, Block):
+                self.record_first_iteration_gains(element.elements, stale, first_gains, swept)
+            elif _is_qblox_play(element) and element.bus in self.crosstalk.matrix and stale:
+                if bus := next((bus for bus in sorted(stale) if bus in swept), None):
+                    raise NotImplementedError(
+                        f"Qblox can't handle a play before its loop sweeps the gain of {bus}: rewrite the QProgram so "
+                        f"the loop sets the gain of {bus} before it plays."
+                    )
+                self.first_iteration_gains[id(element)] = {bus: first_gains[bus] for bus in stale}  # type: ignore[misc]
 
     def stale_read(
         self, elements: list, stale: dict[type, set[str]], read: set[tuple[type, str]], every_set_reads: bool = False
@@ -589,12 +630,13 @@ class _QbloxCrosstalkCompensation:
 
             for bus in flux_vector.bias_vector.keys():
                 if bus not in element_group_bus or element.bus == bus:
-                    operation = self.handle_element(
+                    operations = self.handle_element(
                         element, bus, flux_vector, element_group, element_group_bus, elements
                     )
-                    block.elements.insert(element_idx + additional_elements, operation)
-                    if bus not in element_group_bus:
-                        additional_elements += 1
+                    position = element_idx + additional_elements
+                    block.elements[position:position] = operations
+                    # The element's own bus replaces the element, already taken out of the block.
+                    additional_elements += len(operations) - (bus in element_group_bus)
         return block
 
     def handle_element(
@@ -605,7 +647,7 @@ class _QbloxCrosstalkCompensation:
         element_group: list[int],
         element_group_bus: list[str],
         elements: dict[int, QbloxFluxOperation],
-    ) -> QbloxFluxOperation:
+    ) -> list[QbloxFluxOperation]:
         """Build the compensated ``SetOffset``, ``SetGain`` or play of ``element`` on ``bus``.
 
         Args:
@@ -617,7 +659,8 @@ class _QbloxCrosstalkCompensation:
             elements (dict[int, QbloxFluxOperation]): The elements of the block, by index.
 
         Returns:
-            QbloxFluxOperation: The compensated operation.
+            list[QbloxFluxOperation]: The compensated operation. A play on a bus whose gain is compensated to 0 runs
+            with gain 1, set before it and restored after it.
         """
         bias_vector = flux_vector.bias_vector[bus]
         variable_list: list[Variable] = []
@@ -634,8 +677,96 @@ class _QbloxCrosstalkCompensation:
                 elements,  # type: ignore[arg-type]
             )
             self.flux_terms[id(operation)] = (terms, self.flux_constant(flux_vector)[bus], set(element_group_bus))
-            return operation
-        return self.handle_play(bus, bias_vector, element_group, elements)  # type: ignore[arg-type]
+            return [operation]
+        pulses, gain_restores = self.compensated_pulses(flux_vector, element_group, elements)
+        play = self.handle_play(bus, pulses[bus], element_group, elements)
+        if bus not in gain_restores:
+            return [play]
+        return [SetGain(bus, 1.0), play, SetGain(bus, gain_restores[bus])]
+
+    def compensated_pulses(
+        self, flux_vector: FluxVector, element_group: list[int], elements: dict[int, QbloxFluxOperation]
+    ) -> tuple[dict[str, np.ndarray], dict[str, float]]:
+        """The compensated envelope of each bus for a group of plays.
+
+        A pulse adds to the offset, which already subtracts the flux offsets, so it is compensated with the matrix
+        alone. Once a gain is set, the hardware plays gain * envelope: the envelope is ``M⁻¹ (g ⊙ a)`` divided by the
+        compensated gain of its bus.
+        A gain only scales plays, so a bus that needs a pulse while its gain is compensated to 0 plays with gain 1.
+        When a swept gain would need a different envelope at different points of its sweep, the compensated gain
+        carries the flux and each envelope is normalised to 1, dropping the play amplitude.
+
+        Args:
+            flux_vector (FluxVector): The flux vector of the group, with the user's envelopes.
+            element_group (list[int]): The indices of the plays of the group.
+            elements (dict[int, QbloxFluxOperation]): The elements of the block, by index.
+
+        Returns:
+            tuple[dict[str, np.ndarray], dict[str, float]]: The compensated envelope, per bus, and the compensated
+            gain to restore after the play on each bus that plays with gain 1.
+        """
+        buses = list(self.crosstalk.matrix.keys())
+        pulses = {bus: np.atleast_1d(np.asarray(flux_vector.flux_vector.get(bus, 0.0), dtype=float)) for bus in buses}
+        samples = np.broadcast_shapes(*(pulse.shape for pulse in pulses.values()))
+        pulses = {bus: np.broadcast_to(pulse, samples) for bus, pulse in pulses.items()}
+        gains = next(
+            (self.play_gains[id(elements[i])] for i in element_group if id(elements[i]) in self.play_gains), None
+        )
+        if gains is None:
+            return self.pulse_to_bias(pulses), {}
+
+        # Both sides are affine in the gains, so agreeing at a base point and along each swept bus is enough.
+        gain_values = {bus: np.ravel(np.asarray(gains.get(bus, 0.0), dtype=float)) for bus in buses}
+        base = {bus: float(values[0]) for bus, values in gain_values.items()}
+        points = [base] + [{**base, bus: float(value)} for bus, values in gain_values.items() for value in values[1:]]
+        # A play before its loop sets a gain runs its first iteration with the gain from before the loop.
+        for i in element_group:
+            first_gains = self.first_iteration_gains.get(id(elements[i]), {})
+            points += [{**base, bus: float(value)} for bus, value in first_gains.items() if value is not None]
+        compensated_gains = [self.crosstalk.flux_to_bias(point) for point in points]
+        targets = [self.pulse_to_bias({bus: point[bus] * pulses[bus] for bus in buses}) for point in points]
+        envelopes: dict[str, np.ndarray] = {}
+        gain_restores: dict[str, float] = {}
+        for bus in buses:
+            target = np.stack([point_targets[bus] for point_targets in targets])
+            gain = np.array([point_gains[bus] for point_gains in compensated_gains])
+            playing = ~np.isclose(gain, 0.0, atol=1e-12)
+            ratios = target[playing] / gain[playing, np.newaxis]
+            needs_pulse = not np.allclose(target[~playing], 0.0, atol=1e-12)
+            # With gain 1 the envelope is the target itself, so it must be the same at every point.
+            plays_with_gain_one = needs_pulse and not playing.any() and np.allclose(target, target[:1], atol=1e-12)
+            if not np.allclose(ratios, ratios[:1], atol=1e-12) or (needs_pulse and not plays_with_gain_one):
+                return self.normalised_pulses(pulses), {}
+            if plays_with_gain_one:
+                envelopes[bus] = target[0]
+                gain_restores[bus] = float(gain[0])
+            else:
+                envelopes[bus] = ratios[0] if playing.any() else np.zeros(target.shape[-1])
+        return envelopes, gain_restores
+
+    def normalised_pulses(self, pulses: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        """The compensated pulses scaled to a peak of 1, so a swept gain carries the flux; a bus without pulse gets 0."""
+        envelopes = self.pulse_to_bias(pulses)
+        return {
+            bus: np.abs(envelope) / peak if (peak := np.max(np.abs(envelope))) > 1e-12 else np.zeros_like(envelope)
+            for bus, envelope in envelopes.items()
+        }
+
+    def pulse_to_bias(self, pulses: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        """Compensate pulses with the crosstalk matrix alone, without the flux offsets.
+
+        Args:
+            pulses (dict[str, np.ndarray]): The pulse of each bus. Arrays of the same shape, or scalars.
+
+        Returns:
+            dict[str, np.ndarray]: ``M⁻¹`` applied to the pulses, per bus.
+        """
+        buses = list(self.crosstalk.matrix.keys())
+        shape = np.broadcast_shapes(*(np.shape(pulse) for pulse in pulses.values()))
+        flat = {bus: np.broadcast_to(pulses[bus], shape).ravel() for bus in buses}
+        bias = self.crosstalk.flux_to_bias(flat)  # type: ignore[arg-type]
+        without_pulse = self.crosstalk.flux_to_bias(dict.fromkeys(buses, 0.0))
+        return {bus: (np.asarray(bias[bus]) - without_pulse[bus]).reshape(shape) for bus in buses}
 
     def handle_offset_or_gain(
         self,
@@ -745,9 +876,8 @@ class _QbloxCrosstalkCompensation:
         wait_time = getattr(play_elements[0], "wait_time", None)
 
         waveforms: Sequence[Square | FlatTop] = [elements[element].waveform for element in element_group]  # type: ignore[union-attr, misc]
-        if any(isinstance(element, SetGain) for element in elements.values()):
-            # Normalizes every time gain is used
-            bias_vector = bias_vector / np.max(np.abs(bias_vector)) * np.sign(bias_vector)
+        if not np.all(np.isfinite(bias_vector)):
+            raise ValueError(f"Crosstalk compensation gave a non-finite amplitude on {bus!r}.")
         waveform: Waveform
         if all(isinstance(wf, Square) for wf in waveforms):
             waveform = Square(amplitude=np.max(bias_vector), duration=waveforms[0].duration)
