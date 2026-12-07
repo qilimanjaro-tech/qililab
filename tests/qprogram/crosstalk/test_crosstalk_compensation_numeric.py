@@ -7,6 +7,7 @@ Each case compares the compensated program with ``flux_to_bias`` of the original
 import numpy as np
 import pytest
 from qprogram.blocks import Parallel
+from qprogram.operations import Play
 from qprogram.waveforms import Square
 
 from qililab.qprogram import QProgram
@@ -243,9 +244,37 @@ def inner_head_followed_by_a_block():
     return qp
 
 
+def inner_loop_between_offsets_without_a_wait():
+    qp = QProgram()
+    x = qp.variable("x")
+    y = qp.variable("y")
+    with qp.sweep(x).from_linspace(0, 0.1, 3):
+        qp.set_offset("flux1", x)
+        with qp.sweep(y).from_linspace(0, 0.1, 3):
+            qp.set_offset("flux2", y)
+            qp.wait("flux1", 100)
+        qp.set_offset("flux2", 0.0)
+        qp.wait("flux1", 100)
+    return qp
+
+
+def offsets_on_both_sides_of_a_loop():
+    qp = QProgram()
+    x = qp.variable("x")
+    qp.set_offset("flux1", 0.1)
+    with qp.sweep(x).from_linspace(0, 0.1, 3):
+        qp.set_offset("flux1", x)
+        qp.wait("flux1", 100)
+    qp.set_offset("flux2", 0.2)
+    qp.wait("flux1", 100)
+    return qp
+
+
 @pytest.mark.parametrize(
     "build",
     [
+        inner_loop_between_offsets_without_a_wait,
+        offsets_on_both_sides_of_a_loop,
         single_sweep_with_fixed_flux,
         flux_vs_flux_at_different_levels,
         flux_vs_flux_in_the_inner_loop,
@@ -302,6 +331,49 @@ def test_gain_before_a_sweep_is_kept_apart_from_the_offsets(quantity):
         return qp
 
     check(build, make_crosstalk(np.eye(2)), quantity)
+
+
+def test_gains_on_both_sides_of_a_loop_are_compensated_apart():
+    def build():
+        qp = QProgram()
+        x = qp.variable("x")
+        qp.set_gain("flux1", 0.5)
+        with qp.sweep(x).from_linspace(0, 0.1, 3):
+            qp.set_offset("flux1", x)
+            qp.wait("flux1", 100)
+        qp.set_gain("flux2", 0.3)
+        qp.wait("flux1", 100)
+        return qp
+
+    check(build, make_crosstalk(COUPLED), "gain")
+
+
+@pytest.mark.parametrize("play_inside_the_loop", [False, True])
+def test_plays_on_both_sides_of_a_loop_are_compensated_apart(play_inside_the_loop):
+    """Each play gets M^-1 of its own pulse on every bus, not a merge with the play on the other side of the loop."""
+
+    def build():
+        qp = QProgram()
+        x = qp.variable("x")
+        qp.play("flux1", Square(0.1, 100))
+        with qp.sweep(x).from_linspace(0, 0.1, 3):
+            qp.set_offset("flux1", x)
+            if play_inside_the_loop:
+                qp.play("flux2", Square(0.2, 100))
+            qp.wait("flux1", 100)
+        if not play_inside_the_loop:
+            qp.play("flux2", Square(0.2, 100))
+        qp.wait("flux1", 100)
+        return qp
+
+    compensated = build().with_crosstalk_qblox(make_crosstalk(COUPLED))
+    plays = [node for node in compensated.body.walk() if isinstance(node, Play)]
+    first_plays = {play.bus: play.waveform.amplitude for play in plays[:2]}
+    second_plays = {play.bus: play.waveform.amplitude for play in plays[2:]}
+    inverse = np.linalg.inv(COUPLED)
+    assert first_plays == pytest.approx(dict(zip(BUSES, inverse @ [0.1, 0])))
+    assert second_plays == pytest.approx(dict(zip(BUSES, inverse @ [0, 0.2])))
+    QbloxCompiler().compile(compensated)
 
 
 def test_constant_folded_into_a_shifted_loop_compiles_with_the_same_iteration_count():

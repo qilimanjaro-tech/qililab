@@ -30,7 +30,12 @@ from qprogram_qdac import SetOffset as QdacSetOffset
 from qililab.qprogram.blocks import IfTrigger
 from qililab.qprogram.crosstalk.crosstalk_matrix import CrosstalkMatrix, NonLinearCrosstalkMatrix
 from qililab.qprogram.crosstalk.flux_vector import FluxVector, NonLinearFluxVector
-from qililab.qprogram.crosstalk.utils_crosstalk import CrosstalkElements, NonLinearFlagState, operation_key
+from qililab.qprogram.crosstalk.utils_crosstalk import (
+    PLAY_KEY,
+    CrosstalkElements,
+    NonLinearFlagState,
+    operation_key,
+)
 from qililab.qprogram.operations.measure_reset import MeasureReset
 from qililab.qprogram.operations.play import QbloxPlay
 from qililab.qprogram.variable_ids import unique_variable_id
@@ -343,6 +348,7 @@ class _QbloxCrosstalkCompensation:
                 if body_exit is not None:
                     for key in (str(SetOffset), str(SetGain)):
                         crosstalk_elements.restart_flux_vector(key, check_after_loop=True)
+                    crosstalk_elements.restart_flux_vector(PLAY_KEY)
                 entry = deepcopy(crosstalk_elements.flux_vector)
                 # A rotated head runs at the end of the body where the block's own loops are still at the current point.
                 if body_exit is not None and element.REPEATS:
