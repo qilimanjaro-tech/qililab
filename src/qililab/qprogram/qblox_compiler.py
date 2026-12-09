@@ -1253,8 +1253,11 @@ class QbloxCompiler:
         if len(buses) <= 1:
             return
 
-        # If there is no bus marked for sync, return.
-        if all(not self._buses[bus].marked_for_sync and not self._buses[bus].marked_for_dynamic_sync for bus in buses):
+        # If no bus is marked for sync, each bus has been synced since it last played. They may still have been
+        # synced in different groups that ended at different times, so only skip the sync if they are aligned.
+        if all(
+            not self._buses[bus].marked_for_sync and not self._buses[bus].marked_for_dynamic_sync for bus in buses
+        ) and self._buses_aligned(buses):
             return
 
         # Is there any bus that has dynamic durations?
@@ -1269,6 +1272,18 @@ class QbloxCompiler:
             self._buses[bus].marked_for_sync = False
             self._buses[bus].marked_for_dynamic_sync = False
             self._buses[bus].duration_since_sync = 0
+
+    def _buses_aligned(self, buses: set[str]) -> bool:
+        """Whether the buses are at the same point in time, as the last sync between them would have left them.
+
+        A sync without delays leaves the buses at the same duration. A sync with delays leaves each bus offset by its
+        own delay, so they are also aligned when duration plus delay is the same on all of them.
+        """
+        duration_attr = "static_duration" if self._time_loop_counter == 0 else "duration_since_sync"
+        durations = {bus: getattr(self._buses[bus], duration_attr) for bus in buses}
+        if len(set(durations.values())) == 1:
+            return True
+        return len({durations[bus] + self._buses[bus].delay for bus in buses}) == 1
 
     def _handle_static_sync(self, buses: set[str], include_delay: bool = False) -> None:
         """
