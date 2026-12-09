@@ -25,6 +25,7 @@ import qpysequence.program.instructions as QPyInstructions
 from qpysequence.compiler import Compiler as QPyCompiler
 from qpysequence.constants import INST_MAX_WAIT, INST_MIN_WAIT
 from qpysequence.enums import TriggerCondition as QPyTriggerCondition
+from qpysequence.program.instructions.native_instructions import NativeInstruction
 
 from qililab.config import logger
 from qililab.constants import QBLOXCONSTANTS
@@ -386,6 +387,13 @@ class QbloxCompiler:
         # Pre-processing: Update delay
         if delays is not None:
             for bus in self._buses.keys() & delays.keys():
+                # A delay is a wait at the start of each block, which can't be shorter than INST_MIN_WAIT. Clamping it
+                # would desynchronise the buses, since the syncs still align them on the requested delay.
+                if 0 < abs(delays[bus]) < INST_MIN_WAIT:
+                    raise ValueError(
+                        f"Delay of bus '{bus}' is {delays[bus]} ns. Delays must be 0 or at least {INST_MIN_WAIT} ns "
+                        "in absolute value."
+                    )
                 self._buses[bus].delay = delays[bus]
 
         # Pre-processing: Set markers ON/OFF
@@ -1316,17 +1324,23 @@ class QbloxCompiler:
 
         Raises:
             ValueError: If some short gap can't be folded and ``qp.qblox.pad_short_sync_gaps`` is not set.
+            NotImplementedError: If padding is needed after a wait on a time variable.
         """
         unfoldable = sorted(bus for bus, target in fold_targets.items() if target is None)
         if not unfoldable:
             return 0
-        if getattr(self._qprogram.qblox, "pad_short_sync_gaps", False):
+        if self._qprogram.qblox.pad_short_sync_gaps:
+            # After a wait on a time variable, the correction for the buses left out of a partial sync is applied
+            # once per bus that gets a wait (QHC-1741), so padding every bus would shift them. Circuits, which the
+            # flag is meant for, don't wait on time variables.
+            if self._time_loop_counter > 0:
+                raise NotImplementedError("pad_short_sync_gaps is not supported after a wait on a time variable.")
             return INST_MIN_WAIT
         bus = unfoldable[0]
         raise ValueError(
             f"Cannot sync buses {sorted(buses)}: bus '{bus}' is {duration_diffs[bus]} ns behind, which is "
-            f"shorter than the minimum wait of {INST_MIN_WAIT} ns, and the bus has no wait, play or acquire "
-            f"just before the sync in this block that can be extended. Make the durations before this sync "
+            f"shorter than the minimum wait of {INST_MIN_WAIT} ns, and the bus has no instruction just before "
+            f"the sync in this block that can be extended. Make the durations before this sync "
             f"differ by 0 or by at least {INST_MIN_WAIT} ns, or set `qp.qblox.pad_short_sync_gaps = True` to "
             f"add {INST_MIN_WAIT} ns to every bus of such syncs."
         )
@@ -1354,25 +1368,38 @@ class QbloxCompiler:
         QPyInstructions.AcquireWeighed,
         QPyInstructions.UpdParam,
     )
-    # Parameter updates take no time and only apply at the next real-time instruction, so a gap can be folded into
-    # the instruction before them.
-    _ZERO_TIME_PARAMETER_INSTRUCTIONS = (
-        QPyInstructions.SetMrk,
-        QPyInstructions.SetFreq,
-        QPyInstructions.SetPh,
-        QPyInstructions.SetPhDelta,
-        QPyInstructions.SetAwgGain,
-        QPyInstructions.SetAwgOffs,
-        QPyInstructions.ResetPh,
-        QPyInstructions.ConversionInstruction,
+    # Jumps aren't on the real-time path either, but the fold must not look past them. qpysequence will add a common
+    # base class for jumps with the new Q1ASM; until then they are listed here.
+    _JUMP_INSTRUCTIONS = (
+        QPyInstructions.Jmp,
+        QPyInstructions.Jge,
+        QPyInstructions.Jlt,
+        QPyInstructions.Loop,
     )
+
+    @classmethod
+    def _takes_no_real_time(cls, instruction: object) -> bool:
+        """Whether a gap can be folded into the instruction before this one.
+
+        That is the case for instructions that don't run on the real-time path (parameter updates, ``add``, ``move``,
+        ``nop``, conversion instructions…), since they take no time and parameter updates only apply at the next
+        real-time instruction. Jumps, labels, nested blocks and real-time instructions are not skipped.
+        """
+        if isinstance(instruction, QPyInstructions.ConversionInstruction):
+            return True
+        return (
+            isinstance(instruction, NativeInstruction)
+            and not instruction.is_real_time
+            and not isinstance(instruction, cls._JUMP_INSTRUCTIONS)
+        )
 
     def _find_gap_fold_target(self, bus: str, gap: int) -> int | None:
         """Find the instruction that can absorb a gap shorter than the minimum wait on a bus.
 
         Q1ASM can't wait less than ``INST_MIN_WAIT`` ns, so the gap goes into the duration of the bus's previous
         ``wait``, ``play``, ``acquire`` or ``upd_param`` in the current block (e.g. ``play 0, 1, 52`` becomes
-        ``play 0, 1, 54``). Parameter updates in between are skipped, since they take no time.
+        ``play 0, 1, 54``). Instructions in between that take no time, such as parameter updates or the bin
+        increment after an acquire, are skipped (see `_takes_no_real_time`).
 
         Args:
             bus (str): The bus that has to catch up.
@@ -1386,7 +1413,7 @@ class QbloxCompiler:
         body_end = len(block.components) - block._len_block_epilogue
         for index in range(body_end - 1, body_start - 1, -1):
             instruction = block.components[index]
-            if isinstance(instruction, self._ZERO_TIME_PARAMETER_INSTRUCTIONS):
+            if self._takes_no_real_time(instruction):
                 continue
             if isinstance(instruction, self._GAP_FOLDABLE_INSTRUCTIONS):
                 duration = instruction.arguments[-1]
