@@ -1626,6 +1626,10 @@ class QProgram(SdkQProgram, StructuredProgram):
         def __init__(self, qprogram: "QProgram"):
             self.qprogram = qprogram
             self.disable_autosync: bool = False
+            # Buses a sync leaves 1-3 ns apart are aligned by extending each lagging bus's previous instruction. When
+            # that isn't possible, the compiler raises an error, unless this is True: then it adds 4 ns to every bus
+            # of that sync, which shifts everything after it. Meant for circuits, where that shift doesn't matter.
+            self.pad_short_sync_gaps: bool = False
             self._weight_duration: dict[str, list[int | str]] = {}
 
         @property

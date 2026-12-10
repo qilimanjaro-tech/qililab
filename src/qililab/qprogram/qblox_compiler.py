@@ -25,6 +25,7 @@ import qpysequence.program.instructions as QPyInstructions
 from qpysequence.compiler import Compiler as QPyCompiler
 from qpysequence.constants import INST_MAX_WAIT, INST_MIN_WAIT
 from qpysequence.enums import TriggerCondition as QPyTriggerCondition
+from qpysequence.program.instructions.native_instructions import NativeInstruction
 
 from qililab.config import logger
 from qililab.constants import QBLOXCONSTANTS
@@ -389,6 +390,13 @@ class QbloxCompiler:
         # Pre-processing: Update delay
         if delays is not None:
             for bus in self._buses.keys() & delays.keys():
+                # A delay is a wait at the start of each block, which can't be shorter than INST_MIN_WAIT. Clamping it
+                # would desynchronise the buses, since the syncs still align them on the requested delay.
+                if 0 < abs(delays[bus]) < INST_MIN_WAIT:
+                    raise ValueError(
+                        f"Delay of bus '{bus}' is {delays[bus]} ns. Delays must be 0 or at least {INST_MIN_WAIT} ns "
+                        "in absolute value."
+                    )
                 self._buses[bus].delay = delays[bus]
 
         # Pre-processing: Set markers ON/OFF
@@ -1248,8 +1256,11 @@ class QbloxCompiler:
         if len(buses) <= 1:
             return
 
-        # If there is no bus marked for sync, return.
-        if all(not self._buses[bus].marked_for_sync and not self._buses[bus].marked_for_dynamic_sync for bus in buses):
+        # If no bus is marked for sync, each bus has been synced since it last played. They may still have been
+        # synced in different groups that ended at different times, so only skip the sync if they are aligned.
+        if all(
+            not self._buses[bus].marked_for_sync and not self._buses[bus].marked_for_dynamic_sync for bus in buses
+        ) and self._buses_aligned(buses):
             return
 
         # Is there any bus that has dynamic durations?
@@ -1265,33 +1276,178 @@ class QbloxCompiler:
             self._buses[bus].marked_for_dynamic_sync = False
             self._buses[bus].duration_since_sync = 0
 
+    def _buses_aligned(self, buses: set[str]) -> bool:
+        """Whether the buses are at the same point in time, as the last sync between them would have left them.
+
+        A sync without delays leaves the buses at the same duration. A sync with delays leaves each bus offset by its
+        own delay, so they are also aligned when duration plus delay is the same on all of them.
+        """
+        duration_attr = "static_duration" if self._time_loop_counter == 0 else "duration_since_sync"
+        durations = {bus: getattr(self._buses[bus], duration_attr) for bus in buses}
+        if len(set(durations.values())) == 1:
+            return True
+        return len({durations[bus] + self._buses[bus].delay for bus in buses}) == 1
+
     def _handle_static_sync(self, buses: set[str], include_delay: bool = False) -> None:
         """
         Equalize durations across buses when there are no dynamic waits pending. If self._time_loop_counter == 0, we equalize on `static_duration`.
         Otherwise, we equalize on `duration_since_sync`.
         If include_delay is True, we also align each bus's delay so the  total (duration + delay) is matched.
+
+        A bus that is behind by less than ``INST_MIN_WAIT`` ns can't wait that long, so the gap is added to its previous
+        instruction instead (see `_find_gap_fold_target`). If that isn't possible for some bus, the sync either raises
+        an error or, when ``qp.qblox.pad_short_sync_gaps`` is set, adds ``INST_MIN_WAIT`` ns to every bus of the sync.
         """
         duration_attr = "static_duration" if self._time_loop_counter == 0 else "duration_since_sync"
         max_duration = max(getattr(self._buses[bus], duration_attr) for bus in buses)
         max_delay = max(self._buses[bus].delay for bus in buses) if include_delay else 0
+        duration_diffs = {
+            bus: (max_duration - getattr(self._buses[bus], duration_attr))
+            + ((max_delay - self._buses[bus].delay) if include_delay else 0)
+            for bus in buses
+        }
+
+        # Find where each short gap can be folded before changing anything, so that padding can still be chosen instead.
+        fold_targets = {
+            bus: self._find_gap_fold_target(bus=bus, gap=diff)
+            for bus, diff in duration_diffs.items()
+            if 0 < diff < INST_MIN_WAIT
+        }
+        padding = self._short_sync_gap_padding(buses=buses, duration_diffs=duration_diffs, fold_targets=fold_targets)
+        if padding:
+            fold_targets = {}
+
         for bus in buses:
-            current_duration = getattr(self._buses[bus], duration_attr)
-            delay_diff = (max_delay - self._buses[bus].delay) if include_delay else 0
-            duration_diff = (max_duration - current_duration) + delay_diff
-            if duration_diff > 0:
+            duration_diff = duration_diffs[bus] + padding
+            if duration_diff <= 0:
+                continue
+            fold_target = fold_targets.get(bus)
+            if fold_target is not None:
+                # Too short for a wait of its own: extend the bus's previous instruction instead.
+                self._fold_gap(bus=bus, index=fold_target, gap=duration_diff)
+            else:
                 self._handle_add_waits(bus=bus, duration=duration_diff)
-                # Only update static_duration once; if duration_attr == duration_since_sync, do not
-                # increment static_duration (it represents total compiled time).
-                if duration_attr == "static_duration":
-                    self._buses[bus].static_duration += duration_diff
-                else:
-                    for (
-                        non_synced_bus
-                        # Add a negative penalty for a bus that was not synced with the others
-                    ) in self._buses:
-                        if non_synced_bus not in buses:
-                            self._buses[non_synced_bus].duration_since_sync += -max_duration
-                    self._buses[bus].duration_since_sync += duration_diff
+            self._record_static_sync_wait(
+                bus=bus,
+                buses=buses,
+                duration_attr=duration_attr,
+                duration=duration_diff,
+                max_duration=max_duration + padding,
+            )
+
+    def _short_sync_gap_padding(
+        self, buses: set[str], duration_diffs: dict[str, int], fold_targets: dict[str, int | None]
+    ) -> int:
+        """Padding to add to every bus of a sync: ``INST_MIN_WAIT`` if some short gap can't be folded, else 0.
+
+        Raises:
+            ValueError: If some short gap can't be folded and ``qp.qblox.pad_short_sync_gaps`` is not set.
+            NotImplementedError: If padding is needed after a wait on a time variable.
+        """
+        unfoldable = sorted(bus for bus, target in fold_targets.items() if target is None)
+        if not unfoldable:
+            return 0
+        if self._qprogram.qblox.pad_short_sync_gaps:
+            # After a wait on a time variable, the correction for the buses left out of a partial sync is applied
+            # once per bus that gets a wait (QHC-1741), so padding every bus would shift them. Circuits, which the
+            # flag is meant for, don't wait on time variables.
+            if self._time_loop_counter > 0:
+                raise NotImplementedError("pad_short_sync_gaps is not supported after a wait on a time variable.")
+            return INST_MIN_WAIT
+        bus = unfoldable[0]
+        raise ValueError(
+            f"Cannot sync buses {sorted(buses)}: bus '{bus}' is {duration_diffs[bus]} ns behind, which is "
+            f"shorter than the minimum wait of {INST_MIN_WAIT} ns, and the bus has no instruction just before "
+            f"the sync in this block that can be extended. Make the durations before this sync "
+            f"differ by 0 or by at least {INST_MIN_WAIT} ns, or set `qp.qblox.pad_short_sync_gaps = True` to "
+            f"add {INST_MIN_WAIT} ns to every bus of such syncs."
+        )
+
+    def _record_static_sync_wait(
+        self, bus: str, buses: set[str], duration_attr: str, duration: int, max_duration: int
+    ) -> None:
+        """Account for the time a static sync added to a bus."""
+        # Only update static_duration once; if duration_attr == duration_since_sync, do not
+        # increment static_duration (it represents total compiled time).
+        if duration_attr == "static_duration":
+            self._buses[bus].static_duration += duration
+            return
+        # Add a negative penalty for a bus that was not synced with the others
+        for non_synced_bus in self._buses:
+            if non_synced_bus not in buses:
+                self._buses[non_synced_bus].duration_since_sync += -max_duration
+        self._buses[bus].duration_since_sync += duration
+
+    # Instructions whose duration can absorb a gap shorter than the minimum wait. Their duration is the last argument.
+    _GAP_FOLDABLE_INSTRUCTIONS = (
+        QPyInstructions.Wait,
+        QPyInstructions.Play,
+        QPyInstructions.Acquire,
+        QPyInstructions.AcquireWeighed,
+        QPyInstructions.UpdParam,
+    )
+    # Jumps aren't on the real-time path either, but the fold must not look past them. qpysequence will add a common
+    # base class for jumps with the new Q1ASM; until then they are listed here.
+    _JUMP_INSTRUCTIONS = (
+        QPyInstructions.Jmp,
+        QPyInstructions.Jge,
+        QPyInstructions.Jlt,
+        QPyInstructions.Loop,
+    )
+
+    @classmethod
+    def _takes_no_real_time(cls, instruction: object) -> bool:
+        """Whether a gap can be folded into the instruction before this one.
+
+        That is the case for instructions that don't run on the real-time path (parameter updates, ``add``, ``move``,
+        ``nop``, conversion instructions…), since they take no time and parameter updates only apply at the next
+        real-time instruction. Jumps, labels, nested blocks and real-time instructions are not skipped.
+        """
+        if isinstance(instruction, QPyInstructions.ConversionInstruction):
+            return True
+        return (
+            isinstance(instruction, NativeInstruction)
+            and not instruction.is_real_time
+            and not isinstance(instruction, cls._JUMP_INSTRUCTIONS)
+        )
+
+    def _find_gap_fold_target(self, bus: str, gap: int) -> int | None:
+        """Find the instruction that can absorb a gap shorter than the minimum wait on a bus.
+
+        Q1ASM can't wait less than ``INST_MIN_WAIT`` ns, so the gap goes into the duration of the bus's previous
+        ``wait``, ``play``, ``acquire`` or ``upd_param`` in the current block (e.g. ``play 0, 1, 52`` becomes
+        ``play 0, 1, 54``). Instructions in between that take no time, such as parameter updates or the bin
+        increment after an acquire, are skipped (see `_takes_no_real_time`).
+
+        Args:
+            bus (str): The bus that has to catch up.
+            gap (int): The gap in ns, between 1 and ``INST_MIN_WAIT - 1``.
+
+        Returns:
+            int | None: The index of the instruction in the current block, or None if there is none that can be extended.
+        """
+        block = self._buses[bus].qpy_block_stack[-1]
+        body_start = block._len_block_prologue
+        body_end = len(block.components) - block._len_block_epilogue
+        for index in range(body_end - 1, body_start - 1, -1):
+            instruction = block.components[index]
+            if self._takes_no_real_time(instruction):
+                continue
+            if isinstance(instruction, self._GAP_FOLDABLE_INSTRUCTIONS):
+                duration = instruction.arguments[-1]
+                if isinstance(duration, int) and duration + gap <= INST_MAX_WAIT:
+                    return index
+            return None
+        return None
+
+    def _fold_gap(self, bus: str, index: int, gap: int) -> None:
+        """Add a gap to the duration of the instruction at ``index`` in the bus's current block."""
+        block = self._buses[bus].qpy_block_stack[-1]
+        instruction = block.components[index]
+        *other_arguments, duration = instruction.arguments
+        folded = type(instruction)(*other_arguments, duration + gap)
+        folded.comment = instruction.comment
+        block.components[index] = folded
 
     def _handle_dynamic_sync(self, buses: set[str], include_delay: bool = False) -> None:
         #  TODO: Implement the case where two buses use the time variable - this will require an additional check similar to the one currently done between the maximum time of the other buses (now we ocmpare the max static and the dynamic,

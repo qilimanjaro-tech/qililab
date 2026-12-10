@@ -3738,7 +3738,7 @@ wheels = [
 
 [[package]]
 name = "qililab"
-version = "0.36.0+bsc"
+version = "0.37.0+bsc"
 source = { editable = "." }
 dependencies = [
     { name = "cloudpickle" },
