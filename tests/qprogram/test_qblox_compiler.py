@@ -6630,3 +6630,44 @@ class TestAcquisition:
                                 stop"""
 
         assert is_q1asm_equal(sequences["readout"], expected_q1asm)
+
+    @staticmethod
+    def _sync_groups_at_different_times(last_pulse_duration: int) -> QProgram:
+        """Buses a and b are synced at 100 ns, c and d at 40 ns; then b and c are synced with no pulse in between."""
+        qp = QProgram()
+        with qp.average(10):
+            qp.play(bus="a", waveform=Square(1.0, 100))
+            qp.sync(["a", "b"])
+            qp.play(bus="c", waveform=Square(1.0, 40))
+            qp.sync(["c", "d"])
+            qp.sync(["b", "c"])
+            qp.play(bus="c", waveform=Square(1.0, last_pulse_duration))
+            qp.sync(["b", "c"])
+        return qp
+
+    def test_sync_aligns_buses_synced_in_different_groups(self):
+        """A sync must not be skipped when its buses were synced in different groups that ended at different times."""
+        sequences = QbloxCompiler().compile(qprogram=self._sync_groups_at_different_times(40)).sequences
+        expected_c = """
+            setup:
+                wait_sync        4
+                set_mrk          0
+                upd_param        4
+            main:
+                move             10, R0
+            avg_0:
+                play             0, 1, 40
+                wait             60
+                play             0, 1, 40
+                loop             R0, @avg_0
+                set_mrk          0
+                upd_param        4
+                stop
+        """
+        assert is_q1asm_equal(sequences["c"]._program, expected_c)
+
+    def test_sync_groups_at_different_times_do_not_produce_short_wait(self):
+        """With the skipped sync, c ended 2 ns before b and the next sync raised 'wait: duration must be >= 4'."""
+        sequences = QbloxCompiler().compile(qprogram=self._sync_groups_at_different_times(58)).sequences
+        waits = re.findall(r"^\s*wait\s+(\d+)", repr(sequences["b"]._program), flags=re.MULTILINE)
+        assert waits == ["158"]
