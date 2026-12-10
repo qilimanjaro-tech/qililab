@@ -4170,3 +4170,256 @@ other_max_duration_0:
                                 stop"""
 
         assert is_q1asm_equal(sequences["readout"], expected_q1asm)
+
+    @staticmethod
+    def _sync_groups_at_different_times(last_pulse_duration: int) -> QProgram:
+        """Buses a and b are synced at 100 ns, c and d at 40 ns; then b and c are synced with no pulse in between."""
+        qp = QProgram()
+        with qp.average(10):
+            qp.play(bus="a", waveform=Square(1.0, 100))
+            qp.sync(["a", "b"])
+            qp.play(bus="c", waveform=Square(1.0, 40))
+            qp.sync(["c", "d"])
+            qp.sync(["b", "c"])
+            qp.play(bus="c", waveform=Square(1.0, last_pulse_duration))
+            qp.sync(["b", "c"])
+        return qp
+
+    def test_sync_aligns_buses_synced_in_different_groups(self):
+        """A sync must not be skipped when its buses were synced in different groups that ended at different times."""
+        sequences = QbloxCompiler().compile(qprogram=self._sync_groups_at_different_times(40)).sequences
+        expected_c = """
+            setup:
+                wait_sync        4
+                set_mrk          0
+                upd_param        4
+            main:
+                move             10, R0
+            avg_0:
+                play             0, 1, 40
+                wait             60
+                play             0, 1, 40
+                loop             R0, @avg_0
+                set_mrk          0
+                upd_param        4
+                stop
+        """
+        assert is_q1asm_equal(sequences["c"]._program, expected_c)
+
+    def test_sync_groups_at_different_times_do_not_produce_short_wait(self):
+        """With the skipped sync, c ended 2 ns before b and the next sync raised 'wait: duration must be >= 4'."""
+        sequences = QbloxCompiler().compile(qprogram=self._sync_groups_at_different_times(58)).sequences
+        waits = re.findall(r"^\s*wait\s+(\d+)", repr(sequences["b"]._program), flags=re.MULTILINE)
+        assert waits == ["158"]
+
+    def test_sync_folds_short_gap_into_previous_play(self):
+        """A 2 ns gap at a sync is added to the previous play instead of becoming a wait shorter than 4 ns."""
+        qp = QProgram()
+        with qp.average(10):
+            qp.play(bus="a", waveform=Square(1.0, 52))
+            qp.play(bus="b", waveform=Square(1.0, 54))
+            qp.sync()
+            qp.play(bus="a", waveform=Square(1.0, 40))
+        sequences = QbloxCompiler().compile(qprogram=qp).sequences
+        expected_a = """
+            setup:
+                wait_sync        4
+                set_mrk          0
+                upd_param        4
+            main:
+                move             10, R0
+            avg_0:
+                play             0, 1, 54
+                play             2, 3, 40
+                loop             R0, @avg_0
+                set_mrk          0
+                upd_param        4
+                stop
+        """
+        assert is_q1asm_equal(sequences["a"]._program, expected_a)
+
+    def test_sync_folds_short_gap_into_previous_wait(self):
+        qp = QProgram()
+        with qp.average(10):
+            qp.wait(bus="a", duration=50)
+            qp.play(bus="b", waveform=Square(1.0, 52))
+            qp.sync()
+        sequences = QbloxCompiler().compile(qprogram=qp).sequences
+        waits = re.findall(r"^\s*wait\s+(\d+)", repr(sequences["a"]._program), flags=re.MULTILINE)
+        assert waits == ["52"]
+
+    def test_sync_folds_short_gap_into_previous_acquire(self):
+        qp = QProgram()
+        with qp.average(10):
+            qp.qblox.acquire(bus="readout", weights=IQPair(I=Square(1, 100), Q=Square(0, 100)))
+            qp.play(bus="drive", waveform=Square(1.0, 102))
+            qp.sync()
+        sequences = QbloxCompiler().compile(qprogram=qp).sequences
+        program = repr(sequences["readout"]._program)
+        assert re.search(r"^\s*acquire_weighed\s+.*, 102\s*$", program, flags=re.MULTILINE)
+        assert not re.search(r"^\s*wait\s", program, flags=re.MULTILINE)
+
+    def test_sync_folds_short_gap_past_parameter_updates(self):
+        """Parameter updates take no time, so the gap goes into the play before them."""
+        qp = QProgram()
+        with qp.average(10):
+            qp.play(bus="a", waveform=Square(1.0, 52))
+            qp.set_phase(bus="a", phase=0.5)
+            qp.play(bus="b", waveform=Square(1.0, 54))
+            qp.sync()
+            qp.play(bus="a", waveform=Square(1.0, 40))
+        sequences = QbloxCompiler().compile(qprogram=qp).sequences
+        body = re.findall(r"^\s*(play|set_ph|wait)\s+(.*?)\s*$", repr(sequences["a"]._program), flags=re.MULTILINE)
+        assert body == [("play", "0, 1, 54"), ("set_ph", "79577471"), ("play", "2, 3, 40")]
+
+    def test_sync_folds_short_gap_past_bin_increment_in_for_loop(self):
+        """In a sweep, the bin increment after an acquire takes no time, so the gap goes into the acquire."""
+        qp = QProgram()
+        frequency = qp.variable(label="frequency", domain=Domain.Frequency)
+        with qp.average(10):
+            with qp.for_loop(variable=frequency, start=1e6, stop=3e6, step=1e6):
+                qp.qblox.acquire(bus="readout", weights=IQPair(I=Square(1, 100), Q=Square(0, 100)))
+                qp.play(bus="drive", waveform=Square(1.0, 98))
+                qp.wait(bus="drive", duration=4)
+                qp.sync()
+        sequences = QbloxCompiler().compile(qprogram=qp).sequences
+        program = repr(sequences["readout"]._program)
+        assert re.search(r"^\s*acquire_weighed\s+0, R3, R2, R1, 102\s*$", program, flags=re.MULTILINE)
+        assert re.search(r"^\s*add\s+R3, 1, R3\s*$", program, flags=re.MULTILINE)
+        assert not re.search(r"^\s*wait\s", program, flags=re.MULTILINE)
+
+    @staticmethod
+    def _short_gap_in_empty_block() -> QProgram:
+        qp = QProgram()
+        qp.qblox.disable_autosync = True
+        with qp.average(10):
+            qp.play(bus="a", waveform=Square(1.0, 52))
+            qp.play(bus="b", waveform=Square(1.0, 54))
+            with qp.average(2):
+                qp.sync()
+        return qp
+
+    @staticmethod
+    def _short_gap_after_nested_loop() -> QProgram:
+        qp = QProgram()
+        qp.qblox.disable_autosync = True
+        with qp.average(10):
+            qp.play(bus="b", waveform=Square(1.0, 54))
+            with qp.average(1):
+                qp.play(bus="a", waveform=Square(1.0, 52))
+            qp.sync()
+        return qp
+
+    @staticmethod
+    def _short_gap_after_longest_wait() -> QProgram:
+        qp = QProgram()
+        with qp.average(10):
+            qp.wait(bus="a", duration=65534)
+            qp.wait(bus="b", duration=65536)
+            qp.sync()
+        return qp
+
+    @staticmethod
+    def _short_gap_after_long_square() -> QProgram:
+        """A Square of 100 ns or more compiles to a loop, which ends the bus's block when its duration splits evenly."""
+        qp = QProgram()
+        with qp.average(10):
+            qp.play(bus="a", waveform=Square(1.0, 1000))
+            qp.play(bus="b", waveform=Square(1.0, 1002))
+            qp.sync()
+        return qp
+
+    @pytest.mark.parametrize(
+        "build_qprogram",
+        [
+            pytest.param(_short_gap_in_empty_block, id="empty_block"),
+            pytest.param(_short_gap_after_nested_loop, id="after_nested_loop"),
+            pytest.param(_short_gap_after_long_square, id="after_square_loop"),
+        ],
+    )
+    def test_sync_short_gap_with_nothing_to_fold_into_raises_error(self, build_qprogram):
+        """With nothing before the sync that can be extended, the error names the sync's buses and the gap."""
+        qp = build_qprogram()
+        compiler = QbloxCompiler()
+        with pytest.raises(ValueError, match=re.escape("Cannot sync buses ['a', 'b']: bus 'a' is 2 ns behind")):
+            compiler.compile(qprogram=qp)
+
+    @pytest.mark.parametrize(
+        "build_qprogram",
+        [
+            pytest.param(_short_gap_in_empty_block, id="empty_block"),
+            pytest.param(_short_gap_after_nested_loop, id="after_nested_loop"),
+            pytest.param(_short_gap_after_long_square, id="after_square_loop"),
+        ],
+    )
+    def test_sync_short_gap_with_nothing_to_fold_into_pads_when_enabled(self, build_qprogram):
+        """With pad_short_sync_gaps, the lagging bus waits the gap plus 4 ns instead of raising."""
+        qp = build_qprogram()
+        qp.qblox.pad_short_sync_gaps = True
+        sequences = QbloxCompiler().compile(qprogram=qp).sequences
+        waits = re.findall(r"^\s*wait\s+(\d+)", repr(sequences["a"]._program), flags=re.MULTILINE)
+        assert waits[-1] == "6"
+
+    def test_sync_folds_short_gap_after_long_wait(self):
+        """This compiler splits a wait of 65,534 ns as 65,530 + 4 ns, so the gap goes into the last wait."""
+        sequences = QbloxCompiler().compile(qprogram=self._short_gap_after_longest_wait()).sequences
+        waits = re.findall(r"^\s*wait\s+(\d+)", repr(sequences["a"]._program), flags=re.MULTILINE)
+        assert waits == ["65530", "6"]
+
+    def test_sync_pads_every_bus_when_one_short_gap_cannot_be_folded(self):
+        """Padding is chosen before anything is folded: a bus that could fold its gap is padded like the others."""
+        qp = QProgram()
+        qp.qblox.disable_autosync = True
+        qp.qblox.pad_short_sync_gaps = True
+        with qp.average(10):
+            qp.play(bus="b", waveform=Square(1.0, 54))
+            qp.play(bus="a", waveform=Square(1.0, 52))
+            with qp.average(1):
+                qp.play(bus="c", waveform=Square(1.0, 52))
+            qp.sync()
+        sequences = QbloxCompiler().compile(qprogram=qp).sequences
+        timing = {
+            bus: re.findall(r"^\s*(play|wait)\s+(.*?)\s*$", repr(sequences[bus]._program), flags=re.MULTILINE)
+            for bus in ("a", "b", "c")
+        }
+        assert timing == {
+            "a": [("play", "0, 1, 52"), ("wait", "6")],
+            "b": [("play", "0, 1, 54"), ("wait", "4")],
+            "c": [("play", "0, 1, 52"), ("wait", "6")],
+        }
+
+    def test_sync_padding_after_wait_on_time_variable_raises_error(self):
+        """Padding a partial sync after a wait on a time variable would shift the buses left out of it (QHC-1741)."""
+        qp = QProgram()
+        qp.qblox.disable_autosync = True
+        qp.qblox.pad_short_sync_gaps = True
+        time = qp.variable(label="time", domain=Domain.Time)
+        with qp.for_loop(variable=time, start=100, stop=200, step=100):
+            qp.play(bus="drive", waveform=Square(1.0, 40))
+            qp.wait(bus="drive", duration=time)
+            qp.sync()
+            qp.play(bus="flux", waveform=Square(1.0, 90))
+            qp.play(bus="drive", waveform=Square(1.0, 40))
+            with qp.average(1):
+                qp.play(bus="readout", waveform=Square(1.0, 38))
+            qp.sync(["drive", "readout"])
+            qp.sync()
+            qp.play(bus="readout", waveform=Square(1.0, 20))
+            qp.play(bus="flux", waveform=Square(1.0, 20))
+        compiler = QbloxCompiler()
+        with pytest.raises(
+            NotImplementedError, match="pad_short_sync_gaps is not supported after a wait on a time variable"
+        ):
+            compiler.compile(qprogram=qp)
+
+    @pytest.mark.parametrize("delay", [1, 2, 3, -1, -3])
+    def test_delay_shorter_than_minimum_wait_raises_error(self, delay: int):
+        """A 1-3 ns delay would be clamped to a 4 ns wait while the syncs still align on the requested delay."""
+        qp = QProgram()
+        with qp.average(10):
+            qp.play(bus="a", waveform=Square(1.0, 52))
+            qp.play(bus="b", waveform=Square(1.0, 52))
+        compiler = QbloxCompiler()
+        with pytest.raises(ValueError, match=re.escape(f"Delay of bus 'a' is {delay} ns")):
+            compiler.compile(qprogram=qp, delays={"a": delay})
+
