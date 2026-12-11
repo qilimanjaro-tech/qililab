@@ -337,6 +337,13 @@ class QbloxCompiler:
                 handler = self._handlers.get(type(element))
                 if not handler:
                     raise NotImplementedError(f"{element.__class__} is currently not supported in QBlox.")
+                autosync_loop = not self._qprogram.qblox.disable_autosync and isinstance(
+                    element, (ForLoop, Parallel, Loop, Average)
+                )
+                if autosync_loop:
+                    # The autosync at the end of the loop body runs on every iteration. Sync before the loop too, so
+                    # the time a bus is behind before the loop is waited once, not on every iteration.
+                    self._handle_sync(element=Sync(buses=None))
                 appended = handler(element)
                 if isinstance(element, Block):
                     if isinstance(element, Conditional):
@@ -350,9 +357,7 @@ class QbloxCompiler:
                         # the Qblox pre-pass guarantees no other instruction touches that bus
                         # outside the block -- an autosync here would stretch it to match unrelated buses and
                         # drift it out of phase with the QDAC's fixed trigger cadence on every iteration.
-                        if not self._qprogram.qblox.disable_autosync and isinstance(
-                            element, (ForLoop, Parallel, Loop, Average)
-                        ):
+                        if autosync_loop:
                             self._handle_sync(element=Sync(buses=None), delay=True)
                         if appended:
                             for bus in self._buses:

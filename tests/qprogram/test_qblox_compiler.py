@@ -5531,6 +5531,56 @@ class TestQBloxCompiler:
         waits = re.findall(r"^\s*wait\s+(\d+)", repr(sequences["b"]._program), flags=re.MULTILINE)
         assert waits == ["158"]
 
+    @staticmethod
+    def _unsynced_time_before_loop(sync_before_loop: bool) -> QProgram:
+        """Readout is 110 ns ahead of drive when a 320 ns loop on readout starts."""
+        qp = QProgram()
+        i = qp.variable(label="i", domain=Domain.Scalar, type=int)
+        with qp.average(2):
+            qp.play(bus="drive", waveform=Square(1.0, 40))
+            qp.sync()
+            qp.play(bus="readout", waveform=Square(0.2, 100))
+            qp.wait(bus="readout", duration=10)
+            if sync_before_loop:
+                qp.sync()
+            with qp.for_loop(variable=i, start=0, stop=58, step=1):
+                qp.play(bus="readout", waveform=Square(0.5, 100))
+                qp.wait(bus="readout", duration=220)
+        return qp
+
+    def test_end_of_loop_autosync_counts_time_before_loop_once(self):
+        """The 110 ns drive is behind before the loop is waited once, not on every iteration (QHC-1995)."""
+        sequences, _ = QbloxCompiler().compile(qprogram=self._unsynced_time_before_loop(sync_before_loop=False))
+        expected_drive = """
+            setup:
+                wait_sync        4
+                set_mrk          0
+                upd_param        4
+            main:
+                move             2, R0
+            avg_0:
+                play             0, 1, 40
+                wait             110
+                move             0, R1
+                move             59, R2
+            loop_0:
+                wait             320
+                add              R1, 1, R1
+                loop             R2, @loop_0
+                loop             R0, @avg_0
+                set_mrk          0
+                upd_param        4
+                stop
+        """
+        assert is_q1asm_equal(sequences["drive"]._program, expected_drive)
+
+    def test_end_of_loop_autosync_same_q1asm_with_or_without_sync_before_loop(self):
+        """With autosync, a sync before a loop is already implied, so adding one doesn't change the Q1ASM."""
+        without_sync, _ = QbloxCompiler().compile(qprogram=self._unsynced_time_before_loop(sync_before_loop=False))
+        with_sync, _ = QbloxCompiler().compile(qprogram=self._unsynced_time_before_loop(sync_before_loop=True))
+        for bus in ("drive", "readout"):
+            assert repr(without_sync[bus]._program) == repr(with_sync[bus]._program)
+
     def test_wait_trigger_single_bus_with_pending_upd_param_skips_wait_sync(self):
         """A single-bus wait_trigger flushing a pending upd_param must not emit a wait_sync."""
         qp = QProgram()
@@ -7912,12 +7962,13 @@ class TestQBloxCompiler:
                             set_awg_gain     16383, 16383
                             upd_param        20
                             play             0, 1, 40
+                            wait             60
                             move             5, R0
             avg_0:
                             set_ph           15915494
                             upd_param        20
                             play             0, 1, 40
-                            wait             120
+                            wait             60
                             loop             R0, @avg_0
                             set_mrk          0
                             upd_param        4
