@@ -13,6 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING, Any
 
 import h5py
@@ -27,9 +28,12 @@ from qililab.typings.enums import Parameter
 from qililab.utils.serialization import serialize
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from qililab.platform import Platform
     from qililab.qprogram.qprogram import Calibration, QProgram
-    from qililab.result.database import AutocalMeasurement, DatabaseManager, Measurement
+    from qililab.result.database import AutocalMeasurement, DatabaseManager, DatabaseSchema, Measurement
+    from qililab.result.result_management import InputLoopData, LoopData
 
 
 class StreamArray:
@@ -42,12 +46,20 @@ class StreamArray:
 
     Args:
         shape (list | tuple): Shape of the results array.
-        loops (dict[str, np.ndarray] | dict[str, dict[str, Any]]): dictionary of loops with the name of the loop and the array.
+        loops (Mapping[str, np.ndarray | InputLoopData | LoopData]): dictionary of loops with the name of the loop and either the array or a
+            ``InputLoopData`` dictionary with the array and its ``units``, ``bus`` and ``parameter`` metadata.
         platform (Platform): platform where the experiment was executed
         experiment_name (str): Name of the experiment.
-        db_manager (DatabaseManager): database manager loaded from the database after setting the db parameters.
+        db_manager (DatabaseManager): database manager loaded from the database after setting the db parameters. Its
+            ``database_schema`` selects where the measurement is saved: ``"measurements"`` or ``"autocal"``.
         qprogram (QProgram | None, optional): Qprogram of the experiment, if there is no Qprogram related to the results it is not mandatory. Defaults to None.
         optional_identifier (str | None, optional): String containing a description or any relevant information about the experiment. Defaults to None.
+        autocalibration (bool | None, optional): Deprecated, set ``database_schema`` on the ``DatabaseManager`` instead.
+            If given, it must match ``db_manager.database_schema``: True needs ``"autocal"`` and False
+            ``"measurements"``, otherwise an error is raised. Defaults to None.
+        result_folder (str | None, optional): Absolute folder where the ``.h5`` is saved, named after the experiment,
+            ``qubit_idx``, ``secondary_idx`` and start time. If None, the database manager builds the path from its
+            config base path. Defaults to None.
     """
 
     path: str
@@ -58,7 +70,7 @@ class StreamArray:
     def __init__(
         self,
         shape: list | tuple,
-        loops: dict[str, np.ndarray] | dict[str, dict[str, Any]],
+        loops: Mapping[str, np.ndarray | InputLoopData | LoopData],
         experiment_name: str,
         db_manager: DatabaseManager,
         platform: Platform | None = None,
@@ -66,9 +78,10 @@ class StreamArray:
         calibration: Calibration | None = None,
         bus_mapping: dict[str, str] | None = None,
         optional_identifier: str | None = None,
-        autocalibration: bool = False,
+        autocalibration: bool | None = None,
         qubit_idx: int | str | list[str] | None = None,
         secondary_idx: int | str | list[str] | None = None,
+        result_folder: str | None = None,
     ):
         self.results: np.ndarray
         self.shape = [shape] if isinstance(shape, int) else shape
@@ -80,9 +93,17 @@ class StreamArray:
         self.qprogram = qprogram
         self.calibration = calibration
         self.bus_mapping = bus_mapping
+        if autocalibration is not None:
+            warnings.warn(
+                "`autocalibration` is deprecated and will be removed in a future release. Select the database with "
+                '`get_db_manager(..., database_schema="autocal")` instead.',
+                FutureWarning,
+                stacklevel=2,
+            )
         self.autocalibration = autocalibration
         self.qubit_idx = qubit_idx
         self.second_idx = secondary_idx
+        self.result_folder = result_folder
         self._first_value = True
 
     def __enter__(self):
@@ -96,7 +117,8 @@ class StreamArray:
             if calibration is None and self.platform is not None:
                 calibration = self.platform.calibration
 
-            if self.autocalibration:
+            database_schema = self._database_schema()
+            if database_schema == "autocal":
                 if not calibration:
                     raise ValueError("For autocalibration a Calibration file is mandatory.")
                 self.measurement = self.db_manager.add_autocal_measurement(
@@ -107,8 +129,10 @@ class StreamArray:
                     calibration=calibration,
                     parameters=self.loops,
                     data_shape=self.shape,
+                    result_folder=self.result_folder,
+                    secondary_idx=self.second_idx,
                 )
-            else:
+            elif database_schema == "measurements":
                 self.measurement = self.db_manager.add_measurement(
                     experiment_name=self.experiment_name,
                     experiment_completed=False,
@@ -122,7 +146,10 @@ class StreamArray:
                     target=self._get_index_list(self.qubit_idx),
                     secondary_source=self._get_index_list(self.second_idx),
                     bus_mapping=self.bus_mapping,
+                    result_folder=self.result_folder,
                 )
+            else:
+                raise ValueError(f"StreamArray cannot save to the '{database_schema}' database schema.")
             self.path = self.measurement.result_path
 
             # Save loops
@@ -154,6 +181,18 @@ class StreamArray:
         except Exception as e:
             raise RuntimeError("An error occurred while creating the StreamArray.") from e
 
+    def _database_schema(self) -> DatabaseSchema:
+        """Database schema of the ``db_manager``, checked against the deprecated ``autocalibration`` flag."""
+        database_schema = self.db_manager.database_schema
+        if self.autocalibration is not None:
+            expected = "autocal" if self.autocalibration else "measurements"
+            if database_schema != expected:
+                raise ValueError(
+                    f"`autocalibration={self.autocalibration}` needs a db_manager with database_schema='{expected}', "
+                    f"this one uses '{database_schema}'."
+                )
+        return database_schema
+
     def __setitem__(
         self, key: tuple, value: np.ndarray[Any, np.dtype[np.floating]] | np.ndarray[Any, np.dtype[np.complexfloating]]
     ):
@@ -176,7 +215,7 @@ class StreamArray:
 
         self.measurement = self.measurement.end_experiment(self.db_manager.session, traceback)
 
-    def add_fitting(self, path: str, parameters: dict[str, Any] | None = None):
+    def add_fitting(self, path: str | None = None, parameters: dict[str, Any] | None = None):
         """Attach fitting results to the measurement.
 
         This is a thin wrapper over ``Measurement.add_fitting`` / ``AutocalMeasurement.add_fitting`` that
@@ -184,8 +223,10 @@ class StreamArray:
         It is meant to be called after the ``with`` block has exited (i.e. after ``end_experiment`` has run).
 
         Args:
-            path (str): Path to the fitting results file.
-            parameters (dict[str, Any] | None, optional): Fitting parameters. Defaults to None.
+            path (str | None, optional): Path to the fitting results file. If empty or None, the stored value is
+                kept. Defaults to None.
+            parameters (dict[str, Any] | None, optional): Fitting parameters. If empty or None, the stored value is
+                kept. Defaults to None.
         """
         if self.measurement is None:
             raise RuntimeError("add_fitting must be called after the StreamArray context has exited.")
@@ -347,7 +388,7 @@ def stream_results(shape: tuple, path: str, loops: dict[str, np.ndarray]):
                [0.25, 0.],
                [0.5, 0.],
                [0.75, 0.],
-               [1., 0.]]), {'loop_name': array([0.  , 0.25, 0.5 , 0.75, 1.  ])})
+               [1., 0.]]), {'loop_name': {'array': array([0.  , 0.25, 0.5 , 0.75, 1.  ]), 'units': '', 'bus': '', 'parameter': ''}})
 
     .. note::
 

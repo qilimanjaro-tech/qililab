@@ -71,13 +71,16 @@ from qililab.typings import ChannelID, DistortionState, InstrumentName, OutputID
 from qililab.utils.serialization import deserialize_from
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     import numpy as np
 
     from qililab.instrument_controllers.instrument_controller import InstrumentController
     from qililab.instruments.instrument import Instrument
     from qililab.instruments.qblox.qblox_adc_sequencer import QbloxADCSequencer
     from qililab.qprogram.crosstalk_matrix import CrosstalkMatrix
-    from qililab.result.database import DatabaseManager
+    from qililab.result.database import DatabaseManager, DatabaseSchema
+    from qililab.result.result_management import LoopData
     from qililab.settings import Runcard
 
 
@@ -320,6 +323,7 @@ class Platform:
         """Database manager for experiment class and db stream array"""
 
         self.trigger_runs: int = 0
+        """Number of tries after a timeout error."""
 
         self.qblox_alias_module: list = self._get_qblox_alias_module()
         """List of dict with key the alias of qblox module and value the module_id. Used for the qblox distortions"""
@@ -602,7 +606,7 @@ class Platform:
         value: ParameterValue,
         channel_id: ChannelID | None = None,
         output_id: OutputID | None = None,
-    ):
+    ) -> None:
         """Set a parameter for a platform element.
 
         If connected to an instrument, this function updates both the cache of the :class:`.Platform` object and the
@@ -620,7 +624,7 @@ class Platform:
             output_id (int, optional): ID of the module we want to use to set the parameter, used for Qblox distortion filters. Defaults to None.
         """
         regex_match = re.search(GATE_ALIAS_REGEX, alias)
-        if alias == "platform" or parameter == Parameter.DELAY or regex_match is not None:
+        if alias == "platform" or regex_match is not None:
             if self.digital_compilation_settings is None:
                 raise ValueError("Trying to get parameter of gates settings, but no gates settings exist in platform.")
             self.digital_compilation_settings.set_parameter(
@@ -631,8 +635,8 @@ class Platform:
         element = self.get_element(alias=alias)
 
         if parameter == Parameter.FLUX:
-            self.flux_parameter[alias] = float(value)
             self._process_crosstalk(alias, value)
+            self.flux_parameter[alias] = float(value)
             self._set_bias_from_element(element)
             return
 
@@ -749,7 +753,7 @@ class Platform:
                         output_id=output_id,
                     )
 
-    def _set_bias_from_element(self, element: Bus | InstrumentController | Instrument | None):  # type: ignore[union-attr]
+    def _set_bias_from_element(self, element: Bus | InstrumentController | Instrument | None):
         """Sets the right parameter depending on the instrument defined inside the element.
         This is used in the crosstalk correction.
         The instruments included in this function are: QM, QBlox, SPI and QDevil.
@@ -779,7 +783,8 @@ class Platform:
             parameter = Parameter.VOLTAGE
         if bias[0].name in {"S4g"}:
             parameter = Parameter.CURRENT
-        for flux_alias, flux_value in self.flux_vector.bias_vector.items():  # type: ignore[union-attr]
+        for flux_alias in self.flux_vector.crosstalk.matrix:  # type: ignore[union-attr]
+            flux_value = self.flux_vector.bias_vector[flux_alias]  # type: ignore[union-attr]
             flux_element = self.get_element(alias=flux_alias)
             if bias[0].name in {"QCM", "QRM", "QRM-RF", "QCM-RF"}:
                 offset_channel = flux_element.instruments[0].awg_sequencers[flux_element.channels[0]].outputs[0]
@@ -794,26 +799,70 @@ class Platform:
             flux_element.set_parameter(parameter=parameter, value=flux_value)
         return
 
+    def _select_crosstalk(self, alias: str) -> CrosstalkMatrix | None:
+        """Crosstalk matrix for ``alias``, chosen as in compilation.
+
+        Qblox buses use ``calibration.crosstalk_matrix_ac``, then ``platform.crosstalk``, then ``calibration.crosstalk_matrix``.
+        Other buses use ``platform.crosstalk``, then ``calibration.crosstalk_matrix``.
+        """
+        calibration = self.calibration
+        dc = calibration.crosstalk_matrix if calibration is not None else None
+        ac = calibration.crosstalk_matrix_ac if calibration is not None else None
+        element = self.get_element(alias=alias)
+        is_qblox = any(isinstance(instrument, QbloxModule) for instrument in getattr(element, "instruments", []))
+        candidates = (ac, self.crosstalk, dc) if is_qblox else (self.crosstalk, dc)
+        return next((matrix for matrix in candidates if matrix is not None), None)
+
+    def _crosstalk_for_bus(self, alias: str) -> CrosstalkMatrix:
+        """Crosstalk matrix for ``alias``, see ``_select_crosstalk``.
+
+        Raises:
+            ValueError: If no crosstalk matrix applies to ``alias`` or the chosen one doesn't contain it.
+        """
+        crosstalk = self._select_crosstalk(alias)
+        if crosstalk is None:
+            raise ValueError("Crosstalk matrix has not been set")
+        if alias not in crosstalk.matrix:
+            raise ValueError(f"{alias} not inside crosstalk matrix\n{crosstalk}")
+        return crosstalk
+
+    def _default_flux_buses(self) -> list[str]:
+        """Buses of every crosstalk matrix, each kept only if that matrix is the one chosen for it."""
+        calibration = self.calibration
+        matrices = [self.crosstalk]
+        if calibration is not None:
+            matrices += [calibration.crosstalk_matrix_ac, calibration.crosstalk_matrix]
+        in_use = [matrix for matrix in matrices if matrix is not None]
+        if not in_use:
+            raise ValueError("Crosstalk matrix has not been set")
+        return list(
+            dict.fromkeys(bus for matrix in in_use for bus in matrix.matrix if self._select_crosstalk(bus) is matrix)
+        )
+
     def _process_crosstalk(self, alias: str, value):
         """Calculates the Current/Voltage of the set parameter based on the value of the flux and the crosstalk matrix"""
-        if not self.crosstalk:
-            raise ValueError("Crosstalk matrix has not been set")
-
-        bus_list = list(self.crosstalk.matrix.keys())
+        crosstalk = self._crosstalk_for_bus(alias)
 
         if not self.flux_vector:
             self.flux_vector = FluxVector()
-        for flux in bus_list:
-            if flux not in self.flux_vector.flux_vector.keys():
-                self.flux_vector[flux] = 0
-
-        if alias not in self.crosstalk.matrix.keys():
-            raise ValueError(f"{alias} not inside crosstalk matrix\n{self.crosstalk}")
-
-        if not self.flux_vector.crosstalk or self.crosstalk != self.flux_vector.crosstalk:
-            self.flux_vector.set_crosstalk(self.crosstalk)
+        if self.flux_vector.crosstalk is not crosstalk:
+            self.flux_vector.set_crosstalk(crosstalk)
 
         self.flux_vector[alias] = value
+
+    @staticmethod
+    def _warn_crosstalk_overrides(crosstalk: CrosstalkMatrix | None, calibration: Calibration | None) -> None:
+        """Warns which of ``crosstalk`` and the calibration's crosstalk matrices replaces the other."""
+        if crosstalk is None or calibration is None:
+            return
+        dc, ac = calibration.crosstalk_matrix, calibration.crosstalk_matrix_ac
+        overrides = []
+        if dc is not None and dc is not crosstalk:
+            overrides.append("platform.crosstalk replaces calibration.crosstalk_matrix")
+        if ac is not None and ac is not crosstalk and not ac.matrix.keys().isdisjoint(crosstalk.matrix):
+            overrides.append("calibration.crosstalk_matrix_ac replaces platform.crosstalk on Qblox buses")
+        if overrides:
+            logger.warning(f"Both platform.crosstalk and platform.calibration hold crosstalk: {'; '.join(overrides)}.")
 
     def set_calibration(self, calibration: Calibration | str) -> None:
         """Sets the Calibration class from a given Calibration or the file's path.
@@ -822,8 +871,9 @@ class Platform:
             calibration (Calibration | str): Calibration class or file path.
         """
         if isinstance(calibration, str):
-            self.calibration = deserialize_from(file=calibration, cls=Calibration)
-            return
+            calibration = deserialize_from(file=calibration, cls=Calibration)
+        if calibration is not self.calibration:
+            self._warn_crosstalk_overrides(self.crosstalk, calibration)
         self.calibration = calibration
 
     def set_crosstalk(self, crosstalk: CrosstalkMatrix):
@@ -832,19 +882,21 @@ class Platform:
         Args:
             crosstalk (CrosstalkMatrix): Crosstalk matrix to implement on the sample
         """
+        if crosstalk is not self.crosstalk:
+            self._warn_crosstalk_overrides(crosstalk, self.calibration)
         self.crosstalk = crosstalk
 
     def set_flux_to_zero(self, bus_list: list[str] | None = None):
         """Set all lines inside the crosstalk / bus list to 0 Phi0, sets everything into the crosstalk offsets.
 
         Args:
-            bus_list (list[str] | None, optional): Optional bus list for all the flux used in the experiment. Defaults to the Crosstalk buses.
+            bus_list (list[str] | None, optional): Optional bus list for all the flux used in the experiment. Defaults to the buses of
+                the crosstalk matrices in use.
         """
-        if not self.crosstalk:
-            raise ValueError("Crosstalk matrix has not been set")
-
         if not bus_list:
-            bus_list = list(self.crosstalk.matrix.keys())
+            bus_list = self._default_flux_buses()
+        for flux_alias in bus_list:
+            self._crosstalk_for_bus(flux_alias)
 
         for flux_alias in bus_list:
             self.set_parameter(alias=flux_alias, parameter=Parameter.FLUX, value=0)
@@ -853,27 +905,26 @@ class Platform:
         """Set all lines inside the crosstalk / bus list to 0 Volts / Amperes.
 
         Args:
-            bus_list (list[str] | None, optional): Optional bus list for all the flux used in the experiment. Defaults to the Crosstalk buses.
+            bus_list (list[str] | None, optional): Optional bus list for all the flux used in the experiment. Defaults to the buses of
+                the crosstalk matrices in use.
         """
-
-        if not self.crosstalk:
-            raise ValueError("Crosstalk matrix has not been set")
-
         if not bus_list:
-            bus_list = list(self.crosstalk.matrix.keys())
+            bus_list = self._default_flux_buses()
+        matrices = {flux_alias: self._crosstalk_for_bus(flux_alias) for flux_alias in bus_list}
 
         if not self.flux_vector:
             self.flux_vector = FluxVector()
-        for flux in bus_list:
-            if flux not in self.flux_vector.flux_vector.keys():
-                self.flux_vector[flux] = 0
-            self.flux_vector.bias_vector[flux] = 0
-        self.flux_vector.set_crosstalk_from_bias(self.crosstalk)
+        for crosstalk in {id(matrix): matrix for matrix in matrices.values()}.values():
+            buses = [flux_alias for flux_alias, matrix in matrices.items() if matrix is crosstalk]
+            if self.flux_vector.crosstalk is not crosstalk:
+                self.flux_vector.set_crosstalk(crosstalk)
+            for flux_alias in buses:
+                self.flux_vector.bias_vector[flux_alias] = 0
+            self.flux_vector.set_crosstalk_from_bias(crosstalk)
 
-        for flux_alias in bus_list:
-            element = self.get_element(alias=flux_alias)
-            self._set_bias_from_element(element)
-            self.flux_parameter[flux_alias] = float(cast("float", self.flux_vector.flux_vector[flux_alias]))
+            self._set_bias_from_element(self.get_element(alias=buses[0]))
+            for flux_alias in buses:
+                self.flux_parameter[flux_alias] = float(cast("float", self.flux_vector.flux_vector[flux_alias]))
 
     def _load_instruments(self, instruments_dict: list[dict]) -> list[Instrument]:
         """Instantiates all instrument classes from their respective dictionaries.
@@ -1041,14 +1092,15 @@ class Platform:
                 # ...
 
                 # Define the database manager. Optional, as this can be done inside execute_experiment
-                db_manager = platform.load_db_manager(db_manager_ini_path)
-                db_manager.set_sample_and_cooldown(sample=sample, cooldown=cooldown)
+                db_manager = platform.load_db_manager(db_manager_ini_path, database_schema="qaas")
 
                 settings = get_settings()
                 settings.experiment_results_save_in_database = True
 
                 # Execute the experiment on the platform
-                results_path = platform.execute_experiment(experiment=experiment)
+                results_path = platform.execute_experiment(
+                    experiment=experiment, job_id=job_id, sample=sample, cooldown=cooldown
+                )
                 print(f"Results saved to {results_path}")
 
         Note:
@@ -1059,7 +1111,7 @@ class Platform:
 
         if get_settings().experiment_results_save_in_database and not self.db_manager:
             try:
-                self.load_db_manager()
+                self.load_db_manager(database_schema="qaas")
             except ReferenceError:
                 raise ReferenceError("Missing initialization information at the desired database '.ini' path.")
 
@@ -1188,12 +1240,6 @@ class Platform:
 
         if all(isinstance(instrument, QbloxModule) for instrument in instruments):
             # Retrieve the time of flight parameter from settings
-            instrument_controllers = [
-                controller
-                for controller in self.instrument_controllers.elements
-                if isinstance(controller, QbloxClusterController)
-            ]
-            ext_trigger = any(controller.ext_trigger for controller in instrument_controllers)
             times_of_flight = {
                 bus.alias: int(bus.get_parameter(Parameter.TIME_OF_FLIGHT)) for bus in buses if bus.has_adc()
             }
@@ -1236,7 +1282,6 @@ class Platform:
                     times_of_flight=times_of_flight,
                     delays=delays,
                     markers=markers,
-                    ext_trigger=ext_trigger,
                     qblox_buses=qblox_buses,
                     single_channel=single_channel,
                     bus_distortions=bus_distortions,
@@ -1302,11 +1347,20 @@ class Platform:
             sequences, acquisitions = output.qblox.sequences, output.qblox.acquisitions  # type: ignore[union-attr]
             buses = {bus_alias: self.buses.get(alias=bus_alias) for bus_alias in sequences}
 
+            # The compiler makes every qblox bus wait on the external trigger, so enable it on every cluster in use
+            if output.qblox.requires_external_trigger:  # type: ignore[union-attr]
+                module_aliases = {instrument.alias for bus in buses.values() for instrument in bus.instruments}
+                for controller in self.instrument_controllers.elements:
+                    if isinstance(controller, QbloxClusterController) and any(
+                        module.alias in module_aliases for module in controller.modules
+                    ):
+                        controller.set_ext_trigger()
+
             weight_durations = output.qblox.qprogram.qblox.weight_duration  # type: ignore[union-attr]
             for bus_alias, bus in buses.items():
                 # set up the trigger network if required
-                if bus_alias in output.qblox.qprogram.qblox.trigger_network_required:  # type: ignore[union-attr]
-                    trigger_address = output.qblox.qprogram.qblox.trigger_network_required[bus_alias]  # type: ignore[union-attr]
+                if bus_alias in output.qblox.trigger_network_addresses:  # type: ignore[union-attr]
+                    trigger_address = output.qblox.trigger_network_addresses[bus_alias]  # type: ignore[union-attr]
                     buses[bus_alias]._setup_trigger_network(trigger_address=trigger_address)
                     for controller in self.instrument_controllers.elements:
                         if isinstance(controller, QbloxClusterController):
@@ -1696,9 +1750,6 @@ class Platform:
         sequences_per_qprogram = [output.sequences for output in outputs]
         aquisitions_per_qprogram = [output.acquisitions for output in outputs]
         buses_per_qprogram = self._resolve_qblox_parallel_buses(sequences_per_qprogram=sequences_per_qprogram)
-        self._apply_qblox_distortions_parallel(
-            sequences_per_qprogram=sequences_per_qprogram, buses_per_qprogram=buses_per_qprogram
-        )
         self._apply_qblox_threshold_parallel(outputs=outputs, buses_per_qprogram=buses_per_qprogram)
 
         if debug:
@@ -1733,20 +1784,6 @@ class Platform:
             {bus_alias: self.buses.get(alias=bus_alias) for bus_alias in sequences}
             for sequences in sequences_per_qprogram
         ]
-
-    def _apply_qblox_distortions_parallel(
-        self,
-        sequences_per_qprogram: list[dict[str, Any]],
-        buses_per_qprogram: list[dict[str, Bus]],
-    ) -> None:
-        for qprogram_idx, buses in enumerate(buses_per_qprogram):
-            for bus_alias, bus in buses.items():
-                if bus.distortions:
-                    for distortion in bus.distortions:
-                        for waveform in sequences_per_qprogram[qprogram_idx][bus_alias]._waveforms._waveforms:
-                            sequences_per_qprogram[qprogram_idx][bus_alias]._waveforms.modify(
-                                waveform.name, distortion.apply(waveform.data)
-                            )
 
     def _apply_qblox_threshold_parallel(
         self,
@@ -1888,20 +1925,32 @@ class Platform:
 
         return plotly_figure
 
-    def load_db_manager(self, db_ini_path: str | None = None):
+    def load_db_manager(
+        self,
+        db_ini_path: str | None = None,
+        database_name: str | None = None,
+        database_schema: DatabaseSchema | None = None,
+    ):
         """Load Database Manager from an .ini path containing user DB user information or if no path is given
         it uses '~/database.ini'.
 
         Args:
             db_ini_path (str | None, optional): Database manager initialization file path. Defaults to None.
+            database_name (str | None, optional): Name of the config section inside the `.ini`. Defaults to "postgresql".
+            database_schema (DatabaseSchema | None, optional): Database the manager writes to. See ``DatabaseManager``.
+                Defaults to None.
 
         Returns:
             DatabaseManager: Database manager class
         """
-        if db_ini_path:
-            self.db_manager = get_db_manager(db_ini_path)
-        else:
-            self.db_manager = get_db_manager()
+        input_dict = {
+            "path": db_ini_path,
+            "database_name": database_name,
+            "database_schema": database_schema,
+        }
+        input_dict_clean: dict[str, Any] = {key: value for key, value in input_dict.items() if value is not None}
+
+        self.db_manager = get_db_manager(**input_dict_clean)
         return self.db_manager
 
     def db_real_time_saving(
@@ -1972,7 +2021,7 @@ class Platform:
         self,
         experiment_name: str,
         results: np.ndarray,
-        loops: dict[str, np.ndarray] | dict[str, dict[str, Any]],
+        loops: Mapping[str, np.ndarray | LoopData],
         qprogram: QProgram | None = None,
         description: str | None = None,
     ):
@@ -2005,7 +2054,7 @@ class Platform:
         Args:
             experiment_name (str): Name of the experiment.
             results (np.ndarray): Experiment data.
-            loops (dict[str, np.ndarray]): Dictionary of loops with the name of the loop and the array.
+            loops (Mapping[str, np.ndarray | LoopData]): Dictionary of loops with the name of the loop and the array or its LoopData.
             qprogram (QProgram | None, optional): Qprogram of the experiment, if there is no Qprogram related to the results it is not mandatory. Defaults to None.
             description (str | None, optional): String containing a description or any relevant information about the experiment. Defaults to None.
         """
@@ -2023,9 +2072,9 @@ class Platform:
         for iteration, (loop_name, loop_array) in enumerate(loops.items()):
             if isinstance(loop_array, dict):
                 loop_array = loop_array["array"]
-            if loop_array.shape[0] != shape[iteration] - 1:  # type: ignore
+            if loop_array.shape[0] != shape[iteration] - 1:
                 raise ValueError(
-                    f"Loops dimensions must be the same than the array introduced, {loop_name} as {loop_array.shape[0]} != {shape[iteration]}"  # type: ignore
+                    f"Loops dimensions must be the same than the array introduced, {loop_name} as {loop_array.shape[0]} != {shape[iteration]}"
                 )
 
         stream_array = StreamArray(
@@ -2040,5 +2089,5 @@ class Platform:
 
         with stream_array:
             for index in range(shape[0]):
-                stream_array[index,] = results[index, ...]  # type: ignore
+                stream_array[index,] = results[index, ...]
         return stream_array.path

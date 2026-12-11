@@ -35,7 +35,7 @@ jobs:
         fetch-depth: 1
 
     - name: Install uv
-      uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d  # v10.0.1
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       with:
         python-version: "3.13"
         cache-dependency-glob: |
@@ -44,7 +44,7 @@ jobs:
         enable-cache: true
 
     - name: Configure AWS Credentials (OIDC)
-      uses: aws-actions/configure-aws-credentials@cbe3b392738ccf3f987d68400dafcf4b0624a56c  # v6.2.4
+      uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e  # v6.3.2
       with:
         role-to-assume: arn:aws:iam::723412851021:role/GitHub_actions_role
         aws-region: eu-west-1
@@ -52,7 +52,7 @@ jobs:
     
     - name: Assume deploy role in target account
       id: chained
-      uses: aws-actions/configure-aws-credentials@cbe3b392738ccf3f987d68400dafcf4b0624a56c  # v6.2.4
+      uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e  # v6.3.2
       with:
         role-to-assume: arn:aws:iam::723412851021:role/Code-Artifact-Publish
         aws-region: eu-west-1
@@ -91,5 +91,19 @@ jobs:
         echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"
         echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
+    # Renders the pending changes/ fragments into CHANGELOG.md (this checkout only), so the
+    # docs build below also checks how they render.
+    - name: Render pending changelog fragments
+      run: towncrier build --keep --version unreleased
+
     - name: Build docs
       run: sphinx-build -W -b html docs docs/_build --keep-going
+
+    # sphinx-mdinclude can stop converting a paragraph without any warning, leaving it as raw
+    # Markdown, e.g. after "`code`:" in a paragraph that also contains a link.
+    - name: Check the changelog rendered fully
+      run: |
+        if grep -n '\[PR #' docs/_build/changelog.html; then
+          echo "::error file=CHANGELOG.md::Part of the changelog rendered as raw Markdown."
+          exit 1
+        fi

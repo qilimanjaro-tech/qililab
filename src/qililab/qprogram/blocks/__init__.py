@@ -14,9 +14,10 @@
 
 from .average import Average
 from .block import Block
-from .for_loop import ForLoop
+from .conditional import Conditional
+from .for_loop import ForLoop, for_loop_iterations
 from .infinite_loop import InfiniteLoop
 from .loop import Loop
 from .parallel import Parallel
 
-__all__ = ["Average", "Block", "ForLoop", "InfiniteLoop", "Loop", "Parallel"]
+__all__ = ["Average", "Block", "Conditional", "ForLoop", "InfiniteLoop", "Loop", "Parallel", "for_loop_iterations"]
