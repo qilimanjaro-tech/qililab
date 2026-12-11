@@ -1,3 +1,56 @@
+# qililab 0.37.1 (2026-12-11)
+
+## Features
+
+- Added a `padding_after_measure` argument to `qp.qblox.measure_reset()`: the wait, in ns, on the control bus between the end of the acquisition and the conditional reset pulse.
+
+  ```python
+  qp = QProgram()
+  with qp.average(shots=1000):
+      qp.qblox.measure_reset(
+          bus="readout_q0",
+          waveform="Measure",
+          weights="Weights",
+          control_bus="drive_q0",
+          reset_pulse="Drag",
+          padding_after_measure=1000,  # wait 1 µs instead of 400 ns before the reset pulse
+      )
+  ```
+
+  It defaults to 400 ns, the wait used until now, and can't be lower: the trigger network needs that long to carry the measurement result from the readout module to the control module. Qblox's guideline is 388 ns, and 400 ns keeps a margin. Compiling raises a `ValueError` below 400 ns. Waits longer than 65535 ns are allowed, but the wait can't be a variable. ([PR #1291](https://github.com/qilimanjaro-tech/qililab/pull/1291))
+- Added a `notebook` extra for Plotly in Jupyter. Install it in the environment of your Jupyter kernel to show `QProgram.draw()` and `Platform.draw()` figures with `.show()` and to use live plotting:
+
+  ```bash
+  pip install "qililab[notebook]"
+  ```
+
+  It installs `nbformat`, which Plotly needs for `fig.show()`, and `anywidget`, which `go.FigureWidget` needs on Plotly 6 and later. Without it, fresh installs fail with `ValueError: Mime type rendering requires nbformat>=4.2.0` or `ImportError: Please install anywidget`. Installs without the extra are unchanged. ([PR #1294](https://github.com/qilimanjaro-tech/qililab/pull/1294))
+- Upgraded `qblox-instruments` from 1.0.3 to 1.4.2. qililab now works with Qblox clusters on firmware 0.13 and on firmware 2.x, so clusters on 2.x no longer need another `qblox-instruments` version installed in place of the pinned one.
+
+  With 1.4.2, setting an exponential filter time constant shows a `FutureWarning` from `qblox-instruments`. The parameter qililab uses is deprecated, but it still sets the same value. ([PR #1295](https://github.com/qilimanjaro-tech/qililab/pull/1295))
+- Added `DatabaseManager.close()` and context manager support, to close the manager's database connections once you're done with it:
+
+  ```python
+  with ql.get_db_manager() as db:
+      measurements = db.tail(order_limit=10)
+  ```
+
+  The manager stays usable after `close()`, and the next query opens a new connection. ([PR #1296](https://github.com/qilimanjaro-tech/qililab/pull/1296))
+- Added `qp.qblox.pad_short_sync_gaps`. When a sync leaves a bus 1–3 ns behind and that gap can't be added to the bus's previous instruction, the compiler raises an error by default. With this flag set, it adds 4 ns to every bus of that sync instead, which shifts everything after it by 4 ns. It is meant for circuits, where that shift doesn't matter. It isn't supported after a wait on a time variable, where it raises a `NotImplementedError`. ([PR #1299](https://github.com/qilimanjaro-tech/qililab/pull/1299))
+
+## Bugfixes
+
+- Fixed database queries raising after the network dropped the connection (VPN, laptop sleep). `get_engine()` now checks a pooled connection before using it and replaces it after 30 minutes, stops trying to connect after 10 s, and shows up as `qililab` in `pg_stat_activity.application_name`. Extra `create_engine` arguments passed to `get_engine()` override these defaults. ([PR #1296](https://github.com/qilimanjaro-tech/qililab/pull/1296))
+- Fixed `DatabaseManager.head()` and `DatabaseManager.tail()` leaving a transaction open on every call. The connection stayed `idle in transaction` and kept a lock on the `measurements` table until the Python process ended, which blocked schema changes and every query queued behind them. Both now close their session before returning, and the module-level `load_by_id()` closes the connections it opens. ([PR #1296](https://github.com/qilimanjaro-tech/qililab/pull/1296))
+- Fixed `QbloxCompiler` skipping a sync when its buses had been synced in different groups that ended at different times. The next pulse on the lagging buses then started too early, so two CZs that share a qubit could play at the same time, or compilation failed with `wait: 'duration' must be >= 4`. A sync is now skipped only when its buses are aligned. ([PR #1297](https://github.com/qilimanjaro-tech/qililab/pull/1297))
+- Fixed `QbloxCompiler` failing with `wait: 'duration' must be >= 4` when the buses of a sync differed by 1–3 ns. The gap is now added to the bus's previous `wait`, `play`, `acquire` or `upd_param`, so the buses line up without extra time. If that isn't possible, the error names the sync's buses and the gap, unless `qp.qblox.pad_short_sync_gaps` is set. ([PR #1299](https://github.com/qilimanjaro-tech/qililab/pull/1299))
+- `QbloxCompiler.compile()` now raises a `ValueError` when a bus delay is 1–3 ns in absolute value. The delay `wait` can't be shorter than 4 ns, so such a delay would be clamped while the syncs still align the buses on the requested delay, making them drift apart on every iteration. ([PR #1299](https://github.com/qilimanjaro-tech/qililab/pull/1299))
+
+## Misc
+
+- Locked the complete publishing-tool environment and require third-party wheels, using the same installed tools to validate and upload distributions. ([PR #1277](https://github.com/qilimanjaro-tech/qililab/pull/1277))
+
+
 # qililab 0.37.0 (2026-11-19)
 
 ## Bugfixes
