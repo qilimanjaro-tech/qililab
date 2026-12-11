@@ -1,3 +1,34 @@
+# qililab 0.35.1+bsc (2026-12-11)
+
+## Features
+
+- Added `qp.qblox.pad_short_sync_gaps`. When a sync leaves a bus 1–3 ns behind and that gap can't be added to the bus's previous instruction, the compiler raises an error by default. With this flag set, it adds 4 ns to every bus of that sync instead, which shifts everything after it by 4 ns. It is meant for circuits, where that shift doesn't matter. It isn't supported after a wait on a time variable, where it raises a `NotImplementedError`. ([PR #1305](https://github.com/qilimanjaro-tech/qililab/pull/1305))
+
+## Bugfixes
+
+- Fixed `QbloxCompiler` skipping a sync when its buses had been synced in different groups that ended at different times. The next pulse on the lagging buses then started too early, so two CZs that share a qubit could play at the same time, or compilation failed with `wait: 'duration' must be >= 4`. A sync is now skipped only when its buses are aligned. ([PR #1305](https://github.com/qilimanjaro-tech/qililab/pull/1305))
+- `QbloxCompiler.compile()` now raises a `ValueError` when a bus delay is 1–3 ns in absolute value. The delay `wait` can't be shorter than 4 ns, so such a delay would be clamped while the syncs still align the buses on the requested delay, making them drift apart on every iteration. ([PR #1305](https://github.com/qilimanjaro-tech/qililab/pull/1305))
+- Fixed `QbloxCompiler` failing with `wait: 'duration' must be >= 4` when the buses of a sync differed by 1–3 ns. The gap is now added to the bus's previous `wait`, `play`, `acquire` or `upd_param`, so the buses line up without extra time. If that isn't possible, the error names the sync's buses and the gap, unless `qp.qblox.pad_short_sync_gaps` is set. ([PR #1305](https://github.com/qilimanjaro-tech/qililab/pull/1305))
+
+
+# qililab 0.35.0+euroqcs1 (2026-08-19)
+
+## Features
+
+- Scaled the Qblox threshold value (`Parameter.THRESHOLD`, still set via the runcard/`set_parameter` exactly as before) by the QProgram's actual weight duration instead of the runcard's `integration_length` field; the weight's duration is the integration length. `integration_length` in the runcard was designed for Qblox's non-weighted `acquire`, which Qililab hasn't used since the old pulse/qibo compiler was removed; now, Qililab only ever does weighted acquisitions, so scaling by the runcard field was the wrong source of truth.
+  - `QProgram.qblox.weight_duration` tracks each acquisition's real weight duration, per bus.
+  - Value sent to hardware = `threshold * weight_duration`, computed fresh on every execution.
+  - Resolves on a copy of the QProgram, so reusing the same QProgram across different `Calibration` objects is safe.
+  - `bus_mapping` merges durations onto the same physical bus and resolves calibration against it.
+  - Multiple durations on one bus -> a warning is logged and the first one (in order) is used.
+
+  ([PR #1151](https://github.com/qilimanjaro-tech/qililab/pull/1151))
+
+## Deprecations and Removals
+
+- The runcard's `integration_length` field (on `QbloxADCSequencer`) is deprecated and will be removed in a future release; setting it now emits a `FutureWarning`. The integration length is derived from the QProgram's weight duration instead. ([PR #1151](https://github.com/qilimanjaro-tech/qililab/pull/1151))
+
+
 # qililab 0.35.0 (2026-08-12)
 
 ## Improved Documentation

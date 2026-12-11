@@ -3941,7 +3941,7 @@ wheels = [
 
 [[package]]
 name = "qililab"
-version = "0.35.0+euroqcs1"
+version = "0.35.1+bsc"
 source = { editable = "." }
 dependencies = [
     { name = "dash" },
