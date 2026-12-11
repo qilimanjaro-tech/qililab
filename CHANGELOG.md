@@ -1,4 +1,4 @@
-# qililab 0.37.0+bsc2 (2026-12-11)
+# qililab 0.37.1+bsc (2026-12-11)
 
 ## Features
 
