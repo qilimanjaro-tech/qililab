@@ -3803,7 +3803,7 @@ requires-dist = [
     { name = "qcodes", specifier = "==0.54.3" },
     { name = "qcodes-contrib-drivers", specifier = ">=0.23.0" },
     { name = "qm-qua", marker = "extra == 'quantum-machines'", specifier = "==1.2.4" },
-    { name = "qpysequence", specifier = ">=0.12.0", index = "https://qilimanjaro-723412851021.d.codeartifact.eu-west-1.amazonaws.com/pypi/qilimanjaro/simple" },
+    { name = "qpysequence", git = "https://github.com/qilimanjaro-tech/qpysequence?branch=qhc-1922-linq-herald-instructions" },
     { name = "rich", specifier = ">=14.0.0" },
     { name = "ruamel-yaml", specifier = ">=0.18.10" },
     { name = "scipy", specifier = ">=1.15" },
@@ -3878,16 +3878,12 @@ wheels = [
 
 [[package]]
 name = "qpysequence"
-version = "0.12.0"
-source = { registry = "https://qilimanjaro-723412851021.d.codeartifact.eu-west-1.amazonaws.com/pypi/qilimanjaro/simple" }
+version = "0.12.1.dev9+g183a375"
+source = { git = "https://github.com/qilimanjaro-tech/qpysequence?branch=qhc-1922-linq-herald-instructions#183a375e25b8fd0e9facb7e7c61a27ea81f04e40" }
 dependencies = [
     { name = "loguru" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-]
-sdist = { url = "https://qilimanjaro-723412851021.d.codeartifact.eu-west-1.amazonaws.com/pypi/qilimanjaro/simple/qpysequence/0.12.0/qpysequence-0.12.0.tar.gz", hash = "sha512:5e471cc88e4cfe42f1a07fe40ae74d5d4abb90c8e70ca964e72bdd47b840a67c0fd80a9d8f4343ff19c3998d307bd394ecfe29493feda5969aa0642ffb21a306", size = 142873, upload-time = "2026-11-05T14:32:22.354Z" }
-wheels = [
-    { url = "https://qilimanjaro-723412851021.d.codeartifact.eu-west-1.amazonaws.com/pypi/qilimanjaro/simple/qpysequence/0.12.0/qpysequence-0.12.0-py3-none-any.whl", hash = "sha512:bb72afe85e86c622307b503ee3b7c5564e8eb4a5f117221702f8480bf60789eb818845af05dd91daaf895f068c12b2ab33f5dd4880baac0eddeb24f818784313", size = 120733, upload-time = "2026-11-05T14:32:21.961Z" },
 ]
 
 [[package]]

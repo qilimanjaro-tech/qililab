@@ -2495,6 +2495,26 @@ class TestMethods:
         for call in mock_compile.call_args_list:
             assert call.kwargs["calibration"] is None
 
+    def test_execute_qprograms_parallel_with_measure_herald_raises_error(self, platform: Platform):
+        """The herald's wait_sync would wait for the other QPrograms' sequencers too."""
+        wf = IQPair(I=Square(amplitude=1.0, duration=100), Q=Square(amplitude=0.0, duration=100))
+        herald_qp = QProgram()
+        herald_qp.qblox.measure_herald(bus="readout", waveform=wf, weights=wf)
+        drive_qp = QProgram()
+        drive_qp.play(bus="drive", waveform=wf)
+
+        with (
+            patch.object(Platform, "compile_qprogram") as mock_compile,
+            pytest.raises(
+                NotImplementedError,
+                match=re.escape(
+                    "A QProgram with qp.qblox.measure_herald() can't run in parallel: use platform.execute_qprogram()."
+                ),
+            ),
+        ):
+            platform.execute_qprograms_parallel(qprograms=[drive_qp, herald_qp])
+        mock_compile.assert_not_called()
+
     def test_execute_qprograms_parallel_errors_buses_with_same_rf_switch(self, platform_rf_switch: Platform):
             qprogram_1 = QProgram()
             qprogram_1._buses = {"bus_base"}
