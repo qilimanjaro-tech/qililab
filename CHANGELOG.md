@@ -1,4 +1,4 @@
-# qililab 0.35.0+euroqcs2 (2026-12-11)
+# qililab 0.35.1+bsc (2026-12-11)
 
 ## Features
 
